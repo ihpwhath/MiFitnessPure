@@ -46,6 +46,7 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
     /** 摘要统计口径：去广告类子开关（不含总开关与工具类开关） */
     private static final String[] AD_KEYS = {
             Prefs.KEY_ENABLE_DEVICE_RED_DOT,
+            Prefs.KEY_ENABLE_HEALTH_BANNER,
             Prefs.KEY_ENABLE_MINE_VIP,
             Prefs.KEY_ENABLE_MINE_DOCTOR,
             Prefs.KEY_ENABLE_SPORT_BANNER,
@@ -71,7 +72,8 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
     /** 折叠状态存储（模块自身 prefs，独立于 RemotePreferences） */
     private static final String UI_PREFS = "adaway_ui";
 
-    private XposedService mService;
+    private volatile XposedService mService;
+    private volatile SharedPreferences mRemotePrefs;
     private final Map<String, Switch> switches = new LinkedHashMap<>();
     private final Map<String, View> rows = new LinkedHashMap<>();
     /** 初始化回填开关状态时为 true：此时 setChecked 触发的 listener 不弹说明框、不写回 */
@@ -200,6 +202,9 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
                 {"开屏广告", Prefs.KEY_ENABLE_SPLASH},
                 {"应用更新弹窗", Prefs.KEY_ENABLE_APP_UPDATE},
                 {"会员推广弹窗", Prefs.KEY_ENABLE_VIP_POPUP},
+        });
+        addGroup(root, "健康页", new String[][]{
+                {"推广横幅（好物精选/运营轮播）", Prefs.KEY_ENABLE_HEALTH_BANNER},
         });
         addGroup(root, "我的页", new String[][]{
                 {"我的界面 VIP 会员卡", Prefs.KEY_ENABLE_MINE_VIP},
@@ -367,13 +372,21 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
     /** 位置行右侧的当前值（onServiceBind 后刷新） */
     private TextView exportPathView;
 
+    /** 获取缓存的 RemotePreferences，避免重复 IPC 获取 */
+    private SharedPreferences remotePrefs() {
+        if (mRemotePrefs == null && mService != null) {
+            mRemotePrefs = mService.getRemotePreferences(Prefs.GROUP);
+        }
+        return mRemotePrefs;
+    }
+
     /** 当前导出位置：未连框架前给默认值，连上后读 RemotePreferences */
     private String currentExportPath() {
-        if (mService == null) {
+        SharedPreferences sp = remotePrefs();
+        if (sp == null) {
             return "Download";
         }
-        String v = mService.getRemotePreferences(Prefs.GROUP)
-                .getString(Prefs.KEY_EXPORT_PATH, "Download");
+        String v = sp.getString(Prefs.KEY_EXPORT_PATH, "Download");
         return (v == null || v.trim().isEmpty()) ? "Download" : v.trim();
     }
 
@@ -410,9 +423,9 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
                         if (newPath.equals(oldPath)) {
                             return;
                         }
-                        if (mService != null) {
-                            mService.getRemotePreferences(Prefs.GROUP).edit()
-                                    .putString(Prefs.KEY_EXPORT_PATH, newPath).apply();
+                        SharedPreferences sp = remotePrefs();
+                        if (sp != null) {
+                            sp.edit().putString(Prefs.KEY_EXPORT_PATH, newPath).apply();
                         }
                         if (exportPathView != null) {
                             exportPathView.setText(newPath);
@@ -424,9 +437,9 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
                 .setNeutralButton("恢复默认", new android.content.DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(android.content.DialogInterface dialog, int which) {
-                        if (mService != null) {
-                            mService.getRemotePreferences(Prefs.GROUP).edit()
-                                    .putString(Prefs.KEY_EXPORT_PATH, "Download").apply();
+                        SharedPreferences sp = remotePrefs();
+                        if (sp != null) {
+                            sp.edit().putString(Prefs.KEY_EXPORT_PATH, "Download").apply();
                         }
                         if (exportPathView != null) {
                             exportPathView.setText("Download");
@@ -447,9 +460,8 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
                 .setPositiveButton("重新导出", new android.content.DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(android.content.DialogInterface dialog, int which) {
-                        if (mService != null) {
-                            android.content.SharedPreferences sp =
-                                    mService.getRemotePreferences(Prefs.GROUP);
+                        SharedPreferences sp = remotePrefs();
+                        if (sp != null) {
                             int token = sp.getInt(Prefs.KEY_EXPORT_RESET_TOKEN, 0) + 1;
                             sp.edit().putInt(Prefs.KEY_EXPORT_RESET_TOKEN, token).apply();
                         }
@@ -553,18 +565,19 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
         sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                if (mService != null) {
-                    mService.getRemotePreferences(Prefs.GROUP).edit()
-                            .putBoolean(key, isChecked).apply();
+                if (mBindingDefaults) {
+                    return;
+                }
+                SharedPreferences sp = remotePrefs();
+                if (sp != null) {
+                    sp.edit().putBoolean(key, isChecked).apply();
                 }
                 // 隐藏桌面图标：开关开启 = 隐藏，关闭 = 显示（即时生效，无需重启）
                 if (Prefs.KEY_HIDE_ICON.equals(key)) {
-                    if (!mBindingDefaults) {
-                        applyLauncherIcon(!isChecked);
-                    }
+                    applyLauncherIcon(!isChecked);
                 }
                 // 表盘导出：用户手动打开时弹说明（初始化回填不弹）
-                if (Prefs.KEY_ENABLE_FACE_EXPORT.equals(key) && isChecked && !mBindingDefaults) {
+                if (Prefs.KEY_ENABLE_FACE_EXPORT.equals(key) && isChecked) {
                     showFaceExportNotice();
                 }
                 // 总开关变化会带动其他开关置灰与摘要，统一刷新
@@ -659,10 +672,14 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
     @Override
     public void onServiceBind(XposedService service) {
         mService = service;
+        mRemotePrefs = service.getRemotePreferences(Prefs.GROUP);
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                SharedPreferences sp = mService.getRemotePreferences(Prefs.GROUP);
+                SharedPreferences sp = remotePrefs();
+                if (sp == null) {
+                    return;
+                }
                 mBindingDefaults = true;
                 for (Map.Entry<String, Switch> e : switches.entrySet()) {
                     if (Prefs.KEY_HIDE_ICON.equals(e.getKey())) {
@@ -679,6 +696,9 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
                 }
                 mBindingDefaults = false;
                 mBound = true;
+                if (exportPathView != null) {
+                    exportPathView.setText(currentExportPath());
+                }
                 updateSummary();
             }
         });
@@ -726,5 +746,6 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
     @Override
     public void onServiceDied(XposedService service) {
         mService = null;
+        mRemotePrefs = null;
     }
 }

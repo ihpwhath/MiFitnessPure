@@ -18,3 +18,9 @@
 # ---- 模块自身（manifest 引用类由 AGP 自动 keep，这里兜底）----
 -keep class io.github.hao1196561270.mifitnessadaway.MiFitnessApp { *; }
 -keep class io.github.hao1196561270.mifitnessadaway.SettingsActivity { *; }
+
+# ---- 跨进程反射用到的 Kotlin / Coroutines 接口（防止 R8 改写 Class.forName 字面量）----
+-keep interface kotlin.coroutines.Continuation { *; }
+-keep interface kotlin.jvm.functions.Function0 { *; }
+-keep interface kotlin.jvm.functions.Function1 { *; }
+-keep interface kotlinx.coroutines.CoroutineScope { *; }

@@ -14,12 +14,15 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.view.ViewTreeObserver;
 import android.widget.AdapterView;
+import android.widget.HorizontalScrollView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -28,12 +31,20 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.github.libxposed.api.XposedModule;
 
@@ -43,26 +54,101 @@ import io.github.libxposed.api.XposedModule;
  * 生命周期（libxposed 现代 API）：
  * - onModuleLoaded: 模块加载进目标进程（每个进程一次）
  * - onPackageLoaded: 目标包加载（classloader 就绪前）
- * - onPackageReady: 目标包 classloader 就绪（在此安装 hooks 最安全）
+ * - onPackageReady: 目标包 classloader 就绪（在此安装首屏关键 hooks，非首屏 hooks 延迟至 IdleHandler）
  *
- * 开关（Q15-A / Q16）：设置页通过 libxposed RemotePreferences 写入，
- * 框架自动同步到本进程；hook 在此常驻注册，intercept 内动态读取开关，
- * 关闭时放行原逻辑 → 设置页改完立即生效，无需重启。
+ * 开关：设置页通过 libxposed RemotePreferences 写入，框架自动同步到本进程；
+ * 本模块维护 volatile int mFlags 位掩码快照并监听变更，热路径 ~1ns 无锁门控，改完即生效。
  */
 public class AdAwayModule extends XposedModule {
 
     public static final String TAG = "MiFitnessAdAway";
 
+    /** 共享主线程 Handler，避免反复创建 Handler 实例 */
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+
+    /** View.setTag 合法高位资源 ID 常量（package byte 0x5a >= 2，避开 0x01/0x7e/0x7f 命名空间） */
+    private static final int TAG_HANDLED = 0x5a7a0001;
+    private static final int TAG_SCROLL_DISABLED = 0x5a7a0002;
+    private static final int TAG_WATCHER = 0x5a7a0003;
+
+    // ===================== 位掩码开关快照（P2） =====================
+
+    private static final int FLAG_ALL = 1 << 0;
+    private static final int FLAG_MINE_VIP = 1 << 1;
+    private static final int FLAG_MINE_DOCTOR = 1 << 2;
+    private static final int FLAG_SPORT_BANNER = 1 << 3;
+    private static final int FLAG_SPORT_CARDS = 1 << 4;
+    private static final int FLAG_HEALTH_CONSULT = 1 << 5;
+    private static final int FLAG_SLEEP_CARDS = 1 << 6;
+    private static final int FLAG_DEVICE_RED_DOT = 1 << 7;
+    private static final int FLAG_FACE_EXPORT = 1 << 8;
+    private static final int FLAG_SPLASH = 1 << 9;
+    private static final int FLAG_APP_UPDATE = 1 << 10;
+    private static final int FLAG_WEIGHT_PLAN = 1 << 11;
+    private static final int FLAG_VIP_POPUP = 1 << 12;
+    private static final int FLAG_DND_SYNC = 1 << 13;
+    private static final int FLAG_ANTI_DETECT = 1 << 14;
+    private static final int FLAG_DEBUG_LOG = 1 << 15;
+    private static final int FLAG_HEALTH_BANNER = 1 << 16;
+
+    /** 默认位掩码：除实验/独立开关（表盘导出、勿扰同步）外全部开启 */
+    private static final int DEFAULT_FLAGS =
+            FLAG_ALL | FLAG_MINE_VIP | FLAG_MINE_DOCTOR | FLAG_SPORT_BANNER | FLAG_SPORT_CARDS
+                    | FLAG_HEALTH_CONSULT | FLAG_SLEEP_CARDS | FLAG_DEVICE_RED_DOT | FLAG_SPLASH
+                    | FLAG_APP_UPDATE | FLAG_WEIGHT_PLAN | FLAG_VIP_POPUP | FLAG_ANTI_DETECT
+                    | FLAG_DEBUG_LOG | FLAG_HEALTH_BANNER;
+
+    private volatile int mFlags = DEFAULT_FLAGS;
+    private SharedPreferences mPrefs;
+    private String mProcessName;
+
+    /** 强引用持有 listener，防止 SharedPreferences 内部 WeakHashMap 提前回收 */
+    private final SharedPreferences.OnSharedPreferenceChangeListener mPrefsListener =
+            (prefs, key) -> reloadFlags();
+
+    /** 缓存目标进程 Application Context（消除反复反射 ActivityThread） */
+    private volatile Context mAppContext;
+
+    /** 两阶段安装控制 */
+    private final AtomicBoolean mPhase2Installed = new AtomicBoolean(false);
+    private volatile ClassLoader mTargetClassLoader;
+    private Map<String, Class<?>> mInstallClassCache;
+
+    // ===================== 预缓存反射句柄与单例（P2） =====================
+
+    private volatile Method mFragmentGetView;
+    private volatile Method mFragmentGetArguments;
+    private volatile Method mSetScrollEnabled;
+    private volatile Method mFunction0Invoke;
+    private volatile Method mFunction1Invoke;
+    private volatile Method mNetworkingGetEventEmitter;
+    private volatile Method mEventEmitterEmit;
+    private volatile Method mArgumentsCreateArray;
+    private volatile Method mWritableArrayPushInt;
+    private volatile Method mWritableArrayPushString;
+    private volatile androidx.lifecycle.MutableLiveData<Object> mEmptyLiveData;
+
+    /** DND 观察者补挂所需的类引用（initialize=false，在 FitnessApp.onCreate 后使用） */
+    private volatile Class<?> mZenUtilsClass;
+    private volatile Class<?> mZenSyncHelperClass;
+
     private static boolean isTargetPackage(String pkg) {
         return "com.mi.health".equals(pkg) || "com.xiaomi.wearable".equals(pkg);
     }
 
-    private SharedPreferences mPrefs;
-
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
+        mProcessName = param.getProcessName();
         mPrefs = getRemotePreferences(Prefs.GROUP);
-        log(Log.INFO, TAG, "module loaded, process=" + param.getProcessName() +
+        reloadFlags();
+        if (mPrefs != null) {
+            try {
+                mPrefs.registerOnSharedPreferenceChangeListener(mPrefsListener);
+            } catch (Throwable t) {
+                log(Log.WARN, TAG, "register pref listener failed: " + t.getMessage());
+            }
+        }
+        log(Log.INFO, TAG, "module loaded, process=" + mProcessName +
                 ", api=" + getApiVersion() + ", framework=" + getFrameworkName());
     }
 
@@ -75,19 +161,109 @@ public class AdAwayModule extends XposedModule {
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
-        if (!isTargetPackage(param.getPackageName())) {
+        String pkg = param.getPackageName();
+        if (!isTargetPackage(pkg)) {
             return;
         }
+        long startNs = SystemClock.elapsedRealtimeNanos();
+        ClassLoader cl = param.getClassLoader();
+        mTargetClassLoader = cl;
+
+        boolean isMainProcess = mProcessName == null || mProcessName.isEmpty() || pkg.equals(mProcessName);
+        if (!isMainProcess) {
+            // 子进程（:push / :widgetProvider / :remote 等）跳过全部 UI/RN/弹窗 Hook，仅按需保留反检测
+            if (isEnabled(FLAG_ANTI_DETECT)) {
+                Map<String, Class<?>> subCache = new HashMap<>(2);
+                try {
+                    hookSensorHelper(cl, subCache);
+                } catch (Throwable t) {
+                    log(Log.ERROR, TAG, "sub-process anti-detect hook failed", t);
+                }
+            }
+            if (debugLog()) {
+                log(Log.INFO, TAG, "sub-process " + mProcessName + ": skipped UI/RN hooks");
+            }
+            return;
+        }
+
         try {
-            installHooks(param.getClassLoader());
-            log(Log.INFO, TAG, "all hooks installed");
+            mInstallClassCache = new HashMap<>(48);
+            installPhase1Hooks(cl, mInstallClassCache);
+            schedulePhase2IdleInstall();
+            if (debugLog()) {
+                long elapsedUs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1000L;
+                log(Log.INFO, TAG, "phase1 hooks installed in " + elapsedUs + "us");
+            } else {
+                log(Log.INFO, TAG, "phase1 hooks installed");
+            }
         } catch (Throwable t) {
-            log(Log.ERROR, TAG, "hook install failed", t);
+            log(Log.ERROR, TAG, "phase1 hook install failed", t);
         }
     }
 
+    private void reloadFlags() {
+        SharedPreferences p = mPrefs;
+        if (p == null) {
+            return;
+        }
+        int f = 0;
+        if (p.getBoolean(Prefs.KEY_ENABLE_ALL, true)) f |= FLAG_ALL;
+        if (p.getBoolean(Prefs.KEY_ENABLE_MINE_VIP, true)) f |= FLAG_MINE_VIP;
+        if (p.getBoolean(Prefs.KEY_ENABLE_MINE_DOCTOR, true)) f |= FLAG_MINE_DOCTOR;
+        if (p.getBoolean(Prefs.KEY_ENABLE_SPORT_BANNER, true)) f |= FLAG_SPORT_BANNER;
+        if (p.getBoolean(Prefs.KEY_ENABLE_SPORT_CARDS, true)) f |= FLAG_SPORT_CARDS;
+        if (p.getBoolean(Prefs.KEY_ENABLE_HEALTH_BANNER, true)) f |= FLAG_HEALTH_BANNER;
+        if (p.getBoolean(Prefs.KEY_ENABLE_HEALTH_CONSULT, true)) f |= FLAG_HEALTH_CONSULT;
+        if (p.getBoolean(Prefs.KEY_ENABLE_SLEEP_CARDS, true)) f |= FLAG_SLEEP_CARDS;
+        if (p.getBoolean(Prefs.KEY_ENABLE_DEVICE_RED_DOT, true)) f |= FLAG_DEVICE_RED_DOT;
+        if (p.getBoolean(Prefs.KEY_ENABLE_FACE_EXPORT, false)) f |= FLAG_FACE_EXPORT;
+        if (p.getBoolean(Prefs.KEY_ENABLE_SPLASH, true)) f |= FLAG_SPLASH;
+        if (p.getBoolean(Prefs.KEY_ENABLE_APP_UPDATE, true)) f |= FLAG_APP_UPDATE;
+        if (p.getBoolean(Prefs.KEY_ENABLE_WEIGHT_PLAN, true)) f |= FLAG_WEIGHT_PLAN;
+        if (p.getBoolean(Prefs.KEY_ENABLE_VIP_POPUP, true)) f |= FLAG_VIP_POPUP;
+        if (p.getBoolean(Prefs.KEY_ENABLE_DND_SYNC, false)) f |= FLAG_DND_SYNC;
+        if (p.getBoolean(Prefs.KEY_ENABLE_ANTI_DETECT, true)) f |= FLAG_ANTI_DETECT;
+        if (p.getBoolean(Prefs.KEY_DEBUG_LOG, true)) f |= FLAG_DEBUG_LOG;
+        mFlags = f;
+    }
+
+    private boolean isFlagOn(int flag) {
+        return (mFlags & flag) != 0;
+    }
+
+    /** 受总开关门控的功能判断（单次位运算，~1ns） */
+    private boolean isEnabled(int flag) {
+        int mask = FLAG_ALL | flag;
+        return (mFlags & mask) == mask;
+    }
+
     private boolean debugLog() {
-        return mPrefs != null && Prefs.isEnabled(mPrefs, Prefs.KEY_DEBUG_LOG);
+        return (mFlags & FLAG_DEBUG_LOG) != 0;
+    }
+
+    private androidx.lifecycle.MutableLiveData<Object> emptyLiveData() {
+        androidx.lifecycle.MutableLiveData<Object> ld = mEmptyLiveData;
+        if (ld == null) {
+            ld = new androidx.lifecycle.MutableLiveData<>();
+            mEmptyLiveData = ld;
+        }
+        return ld;
+    }
+
+    /** 统一 initialize=false + 去重查类，避免冷启动触发宿主类 <clinit> 风暴 */
+    private Class<?> loadClass(ClassLoader cl, Map<String, Class<?>> cache, String name)
+            throws ClassNotFoundException {
+        if (cache != null) {
+            Class<?> cached = cache.get(name);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        Class<?> cls = Class.forName(name, false, cl);
+        if (cache != null) {
+            cache.put(name, cls);
+        }
+        return cls;
     }
 
     /** 安装期统一包装：单个 hook 失败只记日志，不连累其他 hook。 */
@@ -104,50 +280,267 @@ public class AdAwayModule extends XposedModule {
         }
     }
 
-    /** 视图树轮询动作（配合 scheduleRepeat 使用）。 */
-    private interface ViewAction {
-        void run(View v);
+    // ===================== 零分配文本与标签工具（P0） =====================
+
+    private static boolean isHandled(View v) {
+        return Boolean.TRUE.equals(v.getTag(TAG_HANDLED));
     }
+
+    private static void markHandled(View v) {
+        v.setTag(TAG_HANDLED, Boolean.TRUE);
+    }
+
+    /** 零分配 CharSequence 子串匹配（避免对 RN Spannable 反复 .toString() 分配 String） */
+    private static boolean csContains(CharSequence cs, String needle) {
+        if (cs == null) {
+            return false;
+        }
+        int nLen = needle.length();
+        int cLen = cs.length();
+        if (nLen == 0) {
+            return true;
+        }
+        if (cLen < nLen) {
+            return false;
+        }
+        char first = needle.charAt(0);
+        int max = cLen - nLen;
+        for (int i = 0; i <= max; i++) {
+            if (cs.charAt(i) != first) {
+                continue;
+            }
+            int j = 1;
+            while (j < nLen && cs.charAt(i + j) == needle.charAt(j)) {
+                j++;
+            }
+            if (j == nLen) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean csEquals(CharSequence cs, String target) {
+        if (cs == null) {
+            return false;
+        }
+        int len = target.length();
+        if (cs.length() != len) {
+            return false;
+        }
+        for (int i = 0; i < len; i++) {
+            if (cs.charAt(i) != target.charAt(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String previewText(CharSequence cs) {
+        if (cs == null) {
+            return "";
+        }
+        int len = Math.min(20, cs.length());
+        return cs.subSequence(0, len).toString();
+    }
+
+    // ===================== 事件驱动防抖视图监听（P0） =====================
+
+    /** 扫描返回值：未命中 / 命中但继续短收敛窗口（防漏同页晚到卡片） / 已彻底完成立即停扫 */
+    private static final int SCAN_MISS = 0;
+    private static final int SCAN_HIT_CONTINUE = 1;
+    private static final int SCAN_DONE = 2;
+
+    private interface ScanTask {
+        int scan(View root);
+    }
+
+    private static final long DEBOUNCE_MS = 80L;
+    private static final long SETTLE_AFTER_HIT_MS = 2500L;
+    private static final long RN_WATCH_TIMEOUT_MS = 15000L;
+    private static final long NATIVE_WATCH_TIMEOUT_MS = 8000L;
+    private static final int MAX_WATCH_SCANS = 12;
 
     /**
-     * 通用轮询：主线程每 800ms 执行一次 action，默认共 9 轮。
-     * 原 scheduleViewScan / scheduleSportViewScan / scheduleAqScan /
-     * scheduleSleepCardScan 四个同形方法合并于此，行为一致。
+     * 事件驱动 + 真正尾随防抖（80ms 起步并按连续未命中退避）+ 最大扫描次数上限 +
+     * 单目标命中即停 / 多目标命中后短收敛窗口 + 超时自毁 + detach 立即注销。
+     * 使用多播 OnGlobalLayoutListener 避免覆盖宿主 ViewGroup.OnHierarchyChangeListener。
      */
-    private void scheduleRepeat(final View root, final int round,
-                                final String errTag, final ViewAction action) {
-        scheduleRepeat(root, round, errTag, action, 8);
-    }
-
-    /** 可定轮数的轮询（服务端晚到的卡给更多轮，如减重方案卡 21 轮约 16 秒）。 */
-    private void scheduleRepeat(final View root, final int round,
-                                final String errTag, final ViewAction action, final int max) {
-        if (round > max) {
+    private void watchView(View root, String errTag, long timeoutMs, ScanTask task) {
+        if (root == null) {
             return;
         }
-        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    action.run(root);
-                    scheduleRepeat(root, round + 1, errTag, action, max);
-                } catch (Throwable t) {
-                    log(Log.ERROR, TAG, errTag, t);
-                }
-            }
-        }, 800);
+        Object prev = root.getTag(TAG_WATCHER);
+        if (prev instanceof DebouncedViewWatcher) {
+            ((DebouncedViewWatcher) prev).dispose();
+        }
+        DebouncedViewWatcher watcher = new DebouncedViewWatcher(root, errTag, timeoutMs, MAX_WATCH_SCANS, task);
+        root.setTag(TAG_WATCHER, watcher);
+        watcher.start();
     }
 
-    /** 目标进程 Context（ActivityThread 反射，三处共用）。 */
+    private final class DebouncedViewWatcher
+            implements ViewTreeObserver.OnGlobalLayoutListener, View.OnAttachStateChangeListener {
+
+        private final WeakReference<View> mRootRef;
+        private final String mErrTag;
+        private final long mTimeoutMs;
+        private final int mMaxScans;
+        private final ScanTask mTask;
+        private boolean mWasAttached;
+        private boolean mHadHit;
+        private int mTotalScans;
+        private int mMissStreak;
+        private boolean mDisposed;
+
+        private final Runnable mScanRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (mDisposed) {
+                    return;
+                }
+                View r = mRootRef.get();
+                if (r == null) {
+                    dispose();
+                    return;
+                }
+                if (mWasAttached && !r.isAttachedToWindow()) {
+                    dispose();
+                    return;
+                }
+                runScan(r);
+            }
+        };
+
+        private final Runnable mTimeoutRunnable = this::dispose;
+
+        DebouncedViewWatcher(View root, String errTag, long timeoutMs, int maxScans, ScanTask task) {
+            mRootRef = new WeakReference<>(root);
+            mErrTag = errTag;
+            mTimeoutMs = timeoutMs;
+            mMaxScans = maxScans;
+            mTask = task;
+            mWasAttached = root.isAttachedToWindow();
+        }
+
+        void start() {
+            View r = mRootRef.get();
+            if (r == null) {
+                return;
+            }
+            if (runScan(r)) {
+                return;
+            }
+            r.addOnAttachStateChangeListener(this);
+            ViewTreeObserver vto = r.getViewTreeObserver();
+            if (vto != null && vto.isAlive()) {
+                vto.addOnGlobalLayoutListener(this);
+            }
+            MAIN_HANDLER.postDelayed(mTimeoutRunnable, mTimeoutMs);
+            if (mWasAttached) {
+                scheduleTrailingScan(120L);
+            }
+        }
+
+        /** 执行一次扫描；返回 true 表示已完成并已 dispose */
+        private boolean runScan(View r) {
+            if (mDisposed) {
+                return true;
+            }
+            mTotalScans++;
+            int status = SCAN_MISS;
+            try {
+                status = mTask.scan(r);
+            } catch (Throwable t) {
+                log(Log.ERROR, TAG, mErrTag, t);
+            }
+            if (status == SCAN_DONE) {
+                dispose();
+                return true;
+            }
+            if (status == SCAN_HIT_CONTINUE) {
+                mHadHit = true;
+                mMissStreak = 0;
+                // 命中后收紧为短收敛窗口（2.5s），兼顾捕获同页晚到卡片与快速自毁
+                MAIN_HANDLER.removeCallbacks(mTimeoutRunnable);
+                MAIN_HANDLER.postDelayed(mTimeoutRunnable, SETTLE_AFTER_HIT_MS);
+            } else {
+                mMissStreak++;
+                if ((mHadHit && mMissStreak >= 3) || mTotalScans >= mMaxScans) {
+                    dispose();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** 真正的尾随防抖：每次事件重置定时器，并随连续未命中拉大退避间隔 */
+        private void scheduleTrailingScan(long baseDelayMs) {
+            if (mDisposed) {
+                return;
+            }
+            long delay = baseDelayMs + Math.min(mMissStreak, 4) * 120L;
+            MAIN_HANDLER.removeCallbacks(mScanRunnable);
+            MAIN_HANDLER.postDelayed(mScanRunnable, delay);
+        }
+
+        @Override
+        public void onGlobalLayout() {
+            scheduleTrailingScan(DEBOUNCE_MS);
+        }
+
+        @Override
+        public void onViewAttachedToWindow(View v) {
+            mWasAttached = true;
+            if (!runScan(v)) {
+                scheduleTrailingScan(DEBOUNCE_MS);
+            }
+        }
+
+        @Override
+        public void onViewDetachedFromWindow(View v) {
+            dispose();
+        }
+
+        void dispose() {
+            if (mDisposed) {
+                return;
+            }
+            mDisposed = true;
+            MAIN_HANDLER.removeCallbacks(mScanRunnable);
+            MAIN_HANDLER.removeCallbacks(mTimeoutRunnable);
+            View r = mRootRef.get();
+            if (r != null) {
+                r.removeOnAttachStateChangeListener(this);
+                ViewTreeObserver vto = r.getViewTreeObserver();
+                if (vto != null && vto.isAlive()) {
+                    vto.removeOnGlobalLayoutListener(this);
+                }
+                if (r.getTag(TAG_WATCHER) == this) {
+                    r.setTag(TAG_WATCHER, null);
+                }
+            }
+        }
+    }
+
+    /** 目标进程 Context（带缓存，避免反复反射 ActivityThread） */
     private Context targetContext() {
+        Context ctx = mAppContext;
+        if (ctx != null) {
+            return ctx;
+        }
         try {
             Object app = Class.forName("android.app.ActivityThread")
                     .getMethod("currentApplication").invoke(null);
-            return (Context) app;
+            if (app instanceof Context) {
+                ctx = (Context) app;
+                mAppContext = ctx;
+                return ctx;
+            }
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "target context failed", t);
-            return null;
         }
+        return null;
     }
 
     /** 表盘缓存根目录（优先按 Context 推导，多用户下仍正确；失败回退硬编码路径）。 */
@@ -164,89 +557,176 @@ public class AdAwayModule extends XposedModule {
         return new File(base, "WatchFace");
     }
 
-    private void installHooks(ClassLoader cl) throws Throwable {
-        // banner 数据 getter（首页/设备/我的/运动/公告共用底座，受总开关控制）
-        hookBannerListGetter(cl, "com.fitness.banner.export.compare.BannerResponseResultV1", "getBannerList");
-        hookBannerListGetter(cl, "com.fitness.banner.export.compare.BannerResponseResultV2", "getBannerList");
+    // ===================== 两阶段 Hook 安装（P1） =====================
 
-        if (Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_SPLASH)) {
-            hookSplashAdPreference(cl);
+    /**
+     * Phase 1（冷启动同步）：仅安装首屏与早期启动必需的 Hook，将非首屏类加载移出冷启动关键路径。
+     */
+    private void installPhase1Hooks(ClassLoader cl, Map<String, Class<?>> cache) throws Throwable {
+        // banner 数据 getter（首页/设备/我的/运动/公告共用底座，受总开关控制）
+        hookBannerListGetter(cl, cache, "com.fitness.banner.export.compare.BannerResponseResultV1", "getBannerList");
+        hookBannerListGetter(cl, cache, "com.fitness.banner.export.compare.BannerResponseResultV2", "getBannerList");
+
+        if (isEnabled(FLAG_SPLASH)) {
+            hookSplashAdPreference(cl, cache);
         }
-        if (Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_MINE_VIP)) {
-            hookMemberVip(cl);
+        // 3.62.0 健康页底部「电商固定投放」/ RN 运营横幅：数据层主方案（首屏即发起请求，必须在 Phase 1）
+        if (isEnabled(FLAG_HEALTH_BANNER)) {
+            hookNetworkingBanner(cl, cache);
         }
-        if (Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_MINE_DOCTOR)) {
-            hookMineDoctor(cl);
+        // YRNCFragment 精准路由（健康页兜底 + 体重/压力/睡眠 RN 页；首页 HealthTabRNFragment 需在 Phase 1 就绪）
+        if (isEnabled(FLAG_HEALTH_BANNER)
+                || isEnabled(FLAG_WEIGHT_PLAN)
+                || isEnabled(FLAG_HEALTH_CONSULT)
+                || isEnabled(FLAG_SLEEP_CARDS)) {
+            hookYrnFragmentRoutes(cl, cache);
         }
-        // RN「我的」页视图树扫描兜底（VIP 卡/问诊卡为 JS 渲染，数据层不可达时隐藏文本节点）
-        if (Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_MINE_VIP) || Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_MINE_DOCTOR)) {
-            hookMineFragmentV4ViewScan(cl);
+        // 伪装忽略电池优化（早期启动及底部 tab 红点）
+        if (isEnabled(FLAG_DEVICE_RED_DOT)) {
+            hookPowerManagerBatteryOpt(cl, cache);
         }
-        if (Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_SPORT_BANNER)) {
-            hookSportBanner(cl);
+        if (isEnabled(FLAG_ANTI_DETECT)) {
+            hookSensorHelper(cl, cache);
         }
-        // 运动页「训练指标以下」运营卡片（运动团/活动推荐，RN 渲染）视图树扫描
-        if (Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_SPORT_CARDS)) {
-            hookSportTabViewScan(cl);
-        }
-        // 健康页问诊卡片（睡眠/心率/血氧/压力四页）：数据层 = PingAnHealth bindOneBanner/bindTwoBanners
-        if (Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_HEALTH_CONSULT)) {
-            hookPingAnConsult(cl);
-            // 睡/心率页顶部「蚂蚁阿福 AI 解读」卡无数据接口，视图层隐藏（Q6-B）
-            hookAqViewHide(cl);
-            // 压力页问诊卡见 hookWeightPlanCard（RN 宿主统一扫描，备注看那）
-        }
-        // 睡眠页底部研究/改善运营卡（Q1-A 开关，Q2-A 视图层精准法）
-        if (Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_SLEEP_CARDS)) {
-            hookSleepCards(cl);
-        }
-        // 体重页「个性化减重方案」整卡 + 压力页问诊卡 + 睡眠页研究/改善卡
-        // （RN 页标题文本扫描 + 上卷移除；任一开关开即安装，运行时各自门控）
-        if (Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_WEIGHT_PLAN)
-                || Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_HEALTH_CONSULT)
-                || Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_SLEEP_CARDS)) {
-            hookWeightPlanCard(cl);
-        }
-        // 设备页红点：主页「系统设置」入口 + 底部导航「设备」tab 红点（伪装忽略电池优化方案）
-        if (Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_DEVICE_RED_DOT)) {
-            hookDeviceRedDots(cl);
-        }
-        // 表盘自动导出：推送前把 resource.bin 换新 ID 写一份到 Download/（实验开关门控，
-        // 安装期即要求 faceExport()，避免开关关闭时白装 dormant hook）
-        if (faceExport()) {
-            hookFaceExport(cl);
-        }
-        if (Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_ANTI_DETECT)) {
-            hookSensorHelper(cl);
-        }
-        // 应用更新弹窗：「发现 App 新版本」CommonDialog（guide_upgrade）
-        if (Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_APP_UPDATE)) {
-            hookAppUpdateDialog(cl);
-        }
-        // 会员推广弹窗（「会员限时低价福利 / 抢先购买」营销弹窗）
-        if (Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_VIP_POPUP)) {
-            hookVipPopup(cl);
-        }
-        // 手环/手机勿扰同步（独立开关，默认关；按约定不受总开关约束）
+        // 手环/手机勿扰同步（独立开关，默认关；isSupportZenMode 会在 FitnessApp.onCreate 内触发）
         if (dndSync()) {
-            hookDndSync(cl);
+            hookDndSync(cl, cache);
         }
+        // FitnessApp.onCreate：缓存 Context、刷新位掩码、触发 Phase 2 IdleHandler、执行 DND 权限日志与补挂
+        hookFitnessAppOnCreate(cl, cache);
+        // MainActivity.onCreate：Phase 2 兜底入口 + 刷新位掩码
+        hookMainActivityOnCreate(cl, cache);
+    }
+
+    private void schedulePhase2IdleInstall() {
+        MAIN_HANDLER.post(() -> {
+            if (mPhase2Installed.get()) {
+                return;
+            }
+            Looper.myQueue().addIdleHandler(() -> {
+                installPhase2HooksOnce("idle");
+                return false;
+            });
+        });
+    }
+
+    private void installPhase2HooksOnce(String trigger) {
+        if (!mPhase2Installed.compareAndSet(false, true)) {
+            return;
+        }
+        ClassLoader cl = mTargetClassLoader;
+        if (cl == null) {
+            return;
+        }
+        long startNs = SystemClock.elapsedRealtimeNanos();
+        Map<String, Class<?>> cache = mInstallClassCache;
+        if (cache == null) {
+            cache = new HashMap<>(32);
+        }
+        try {
+            if (isEnabled(FLAG_MINE_VIP)) {
+                hookMemberVip(cl, cache);
+            }
+            if (isEnabled(FLAG_MINE_DOCTOR)) {
+                hookMineDoctor(cl, cache);
+            }
+            // RN「我的」页视图树扫描兜底（同时也是表盘导出的备份触发入口）
+            if (isEnabled(FLAG_MINE_VIP) || isEnabled(FLAG_MINE_DOCTOR) || faceExport()) {
+                hookMineFragmentV4ViewScan(cl, cache);
+            }
+            if (isEnabled(FLAG_SPORT_BANNER)) {
+                hookSportBanner(cl, cache);
+            }
+            if (isEnabled(FLAG_SPORT_CARDS)) {
+                hookSportTabViewScan(cl, cache);
+            }
+            if (isEnabled(FLAG_HEALTH_CONSULT)) {
+                hookPingAnConsult(cl, cache);
+            }
+            if (isEnabled(FLAG_HEALTH_CONSULT) || isEnabled(FLAG_SLEEP_CARDS)) {
+                hookAqViewHide(cl, cache);
+            }
+            if (isEnabled(FLAG_SLEEP_CARDS)) {
+                hookSleepCards(cl, cache);
+            }
+            if (isEnabled(FLAG_DEVICE_RED_DOT)) {
+                hookFaceHelperRedDots(cl, cache);
+            }
+            if (faceExport()) {
+                hookFaceExport(cl, cache);
+            }
+            if (isEnabled(FLAG_APP_UPDATE)) {
+                hookAppUpdateDialog(cl, cache);
+            }
+            if (isEnabled(FLAG_VIP_POPUP)) {
+                hookVipPopup(cl, cache);
+            }
+            if (debugLog()) {
+                long elapsedUs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1000L;
+                log(Log.INFO, TAG, "phase2 hooks installed (" + trigger + ") in " + elapsedUs + "us");
+            } else {
+                log(Log.INFO, TAG, "phase2 hooks installed (" + trigger + ")");
+            }
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "phase2 hook install failed", t);
+        } finally {
+            cache.clear();
+            mInstallClassCache = null;
+        }
+    }
+
+    private void hookFitnessAppOnCreate(ClassLoader cl, Map<String, Class<?>> cache) {
+        tryHook("FitnessApp.onCreate (lifecycle)", () -> {
+            Class<?> app = loadClass(cl, cache, "com.xiaomi.fitness.FitnessApp");
+            Method onCreate = app.getDeclaredMethod("onCreate");
+            onCreate.setAccessible(true);
+            hook(onCreate).intercept(chain -> {
+                Object self = chain.getThisObject();
+                if (self instanceof Context) {
+                    mAppContext = (Context) self;
+                }
+                reloadFlags();
+                Object result = chain.proceed();
+                schedulePhase2IdleInstall();
+                if (dndSync()) {
+                    logDndPermission();
+                    Class<?> zenUtils = mZenUtilsClass;
+                    Class<?> syncHelper = mZenSyncHelperClass;
+                    if (zenUtils != null && syncHelper != null) {
+                        scheduleDndObserverReregister(zenUtils, syncHelper);
+                    }
+                }
+                return result;
+            });
+        });
+    }
+
+    private void hookMainActivityOnCreate(ClassLoader cl, Map<String, Class<?>> cache) {
+        tryHook("MainActivity.onCreate (phase2 fallback)", () -> {
+            Class<?> act = loadClass(cl, cache, "com.xiaomi.fitness.main.MainActivity");
+            Method onCreate = act.getDeclaredMethod("onCreate", Bundle.class);
+            onCreate.setAccessible(true);
+            hook(onCreate).intercept(chain -> {
+                reloadFlags();
+                installPhase2HooksOnce("MainActivity");
+                return chain.proceed();
+            });
+        });
     }
 
     // ===================== banner 数据 getter（总开关） =====================
 
     /**
      * 让 BannerResponseResult.getBannerList() 在总开关开启时返回空列表。
-     * 注意：getter 无页面上下文，故受总开关门控，不由单项开关控制；
-     * 单项页面开关在下层各自 hook 处生效。
      */
-    private void hookBannerListGetter(ClassLoader cl, String clsName, String methodName) throws Throwable {
+    private void hookBannerListGetter(ClassLoader cl, Map<String, Class<?>> cache,
+                                      String clsName, String methodName) {
         tryHook(clsName + "." + methodName, () -> {
-            Class<?> clazz = Class.forName(clsName, true, cl);
+            Class<?> clazz = loadClass(cl, cache, clsName);
             Method m = clazz.getDeclaredMethod(methodName);
             m.setAccessible(true);
             hook(m).intercept(chain -> {
-                if (!Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_ALL)) {
+                if (!isFlagOn(FLAG_ALL)) {
                     return chain.proceed();
                 }
                 if (debugLog()) {
@@ -257,21 +737,186 @@ public class AdAwayModule extends XposedModule {
         });
     }
 
-    // ===================== 开屏广告缓存（本地） =====================
+    // ===================== 3.62.0 健康页底部电商投放 / RN 运营横幅（数据层主方案） =====================
 
     /**
-     * 开屏广告数据存于本地 SharedPreferences（SplashAdPreference.SPLASH_AD_LIST JSON）。
-     * SplashActivity / SplashAdActivity 通过 getShowSplashAdItem() 读取缓存并展示，
-     * 网络 banner 清空不影响本地缓存，因此必须让该读取方法返回 null。
-     * （SplashAdActivity.delChangeFiles 对 null 有判空，安全）
+     * 拦截 React Native NetworkingModule.sendRequestInternal(...)：
+     * 命中 /ops/v1/resource/banner_list 时跳过真实网络请求，向 JS 发送标准
+     * didCompleteNetworkResponse([requestId, "blocked"]) 错误回调并 return null，
+     * 触发 he-816 静默返回 [] → he-871 零渲染、零占位、零布局抖动。
+     * 全程使用宿主 ClassLoader 反射，不直接引用任何 RN 类。
      */
-    private void hookSplashAdPreference(ClassLoader cl) throws Throwable {
+    private void hookNetworkingBanner(ClassLoader cl, Map<String, Class<?>> cache) {
+        tryHook("NetworkingModule.sendRequestInternal (RN banner)", () -> {
+            Class<?> netCls = loadClass(cl, cache, "com.facebook.react.modules.network.NetworkingModule");
+            Method target = resolveSendRequestInternal(netCls, cl, cache);
+            if (target == null) {
+                throw new NoSuchMethodException("NetworkingModule.sendRequestInternal");
+            }
+            target.setAccessible(true);
+
+            // 预缓存反射句柄（均使用 initialize=false，失败时延迟解析不阻断 hook 安装）
+            cacheNetworkingReflectionHandles(netCls, cl, cache);
+
+            hook(target).intercept(chain -> {
+                if (!isEnabled(FLAG_HEALTH_BANNER)) {
+                    return chain.proceed();
+                }
+                Object urlObj = chain.getArg(1);
+                if (urlObj instanceof String && ((String) urlObj).contains("/ops/v1/resource/banner_list")) {
+                    try {
+                        Object reqIdObj = chain.getArg(2);
+                        int requestId = reqIdObj instanceof Integer ? (Integer) reqIdObj : 0;
+                        emitNetworkBlockedError(chain.getThisObject(), requestId);
+                        if (debugLog()) {
+                            log(Log.INFO, TAG, "RN banner_list blocked: reqId=" + requestId);
+                        }
+                    } catch (Throwable t) {
+                        log(Log.ERROR, TAG, "RN banner_list emit error failed", t);
+                    }
+                    return null;
+                }
+                return chain.proceed();
+            });
+        });
+    }
+
+    private Method resolveSendRequestInternal(Class<?> netCls, ClassLoader cl, Map<String, Class<?>> cache) {
+        try {
+            Class<?> readableArray = loadClass(cl, cache, "com.facebook.react.bridge.ReadableArray");
+            Class<?> readableMap = loadClass(cl, cache, "com.facebook.react.bridge.ReadableMap");
+            return netCls.getDeclaredMethod("sendRequestInternal",
+                    String.class, String.class, int.class,
+                    readableArray, readableMap, String.class,
+                    boolean.class, int.class, boolean.class);
+        } catch (Throwable ignored) {
+            // 签名微调兜底：按方法名 + 前 3 参数 (String, String, int) 匹配
+        }
+        for (Method cand : netCls.getDeclaredMethods()) {
+            if (!"sendRequestInternal".equals(cand.getName())) {
+                continue;
+            }
+            Class<?>[] ps = cand.getParameterTypes();
+            if (ps.length >= 3
+                    && ps[0] == String.class
+                    && ps[1] == String.class
+                    && ps[2] == int.class) {
+                return cand;
+            }
+        }
+        return null;
+    }
+
+    private void cacheNetworkingReflectionHandles(Class<?> netCls, ClassLoader cl, Map<String, Class<?>> cache) {
+        try {
+            Method getEmitter = null;
+            try {
+                getEmitter = netCls.getDeclaredMethod("getEventEmitter");
+            } catch (NoSuchMethodException e) {
+                try {
+                    getEmitter = netCls.getDeclaredMethod("getEventEmitter", String.class);
+                } catch (NoSuchMethodException e2) {
+                    getEmitter = netCls.getMethod("getEventEmitter");
+                }
+            }
+            getEmitter.setAccessible(true);
+            mNetworkingGetEventEmitter = getEmitter;
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "cache getEventEmitter deferred: " + t.getMessage());
+        }
+
+        try {
+            Class<?> argsCls = loadClass(cl, cache, "com.facebook.react.bridge.Arguments");
+            Method createArr = argsCls.getMethod("createArray");
+            createArr.setAccessible(true);
+            mArgumentsCreateArray = createArr;
+
+            Class<?> waCls = loadClass(cl, cache, "com.facebook.react.bridge.WritableArray");
+            Method pushInt = waCls.getMethod("pushInt", int.class);
+            pushInt.setAccessible(true);
+            mWritableArrayPushInt = pushInt;
+
+            Method pushStr = waCls.getMethod("pushString", String.class);
+            pushStr.setAccessible(true);
+            mWritableArrayPushString = pushStr;
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "cache Arguments/WritableArray deferred: " + t.getMessage());
+        }
+
+        try {
+            Class<?> emitterCls = loadClass(cl, cache,
+                    "com.facebook.react.modules.core.DeviceEventManagerModule$RCTDeviceEventEmitter");
+            Method emit = emitterCls.getMethod("emit", String.class, Object.class);
+            emit.setAccessible(true);
+            mEventEmitterEmit = emit;
+        } catch (Throwable ignored) {
+            // 首次触发时从 emitter 实例类解析
+        }
+    }
+
+    private void emitNetworkBlockedError(Object networkingModule, int requestId) throws Throwable {
+        if (networkingModule == null) {
+            return;
+        }
+        Method getEmitter = mNetworkingGetEventEmitter;
+        if (getEmitter == null) {
+            try {
+                getEmitter = networkingModule.getClass().getDeclaredMethod("getEventEmitter");
+            } catch (NoSuchMethodException e) {
+                getEmitter = networkingModule.getClass().getDeclaredMethod("getEventEmitter", String.class);
+            }
+            getEmitter.setAccessible(true);
+            mNetworkingGetEventEmitter = getEmitter;
+        }
+        Object emitter = getEmitter.getParameterTypes().length == 0
+                ? getEmitter.invoke(networkingModule)
+                : getEmitter.invoke(networkingModule, "sendRequestInternal");
+        if (emitter == null) {
+            return;
+        }
+
+        Method createArr = mArgumentsCreateArray;
+        Method pushInt = mWritableArrayPushInt;
+        Method pushStr = mWritableArrayPushString;
+        if (createArr == null || pushInt == null || pushStr == null) {
+            ClassLoader cl = networkingModule.getClass().getClassLoader();
+            Class<?> argsCls = Class.forName("com.facebook.react.bridge.Arguments", false, cl);
+            createArr = argsCls.getMethod("createArray");
+            createArr.setAccessible(true);
+            mArgumentsCreateArray = createArr;
+
+            Class<?> waCls = Class.forName("com.facebook.react.bridge.WritableArray", false, cl);
+            pushInt = waCls.getMethod("pushInt", int.class);
+            pushInt.setAccessible(true);
+            mWritableArrayPushInt = pushInt;
+
+            pushStr = waCls.getMethod("pushString", String.class);
+            pushStr.setAccessible(true);
+            mWritableArrayPushString = pushStr;
+        }
+
+        Object args = createArr.invoke(null);
+        pushInt.invoke(args, requestId);
+        pushStr.invoke(args, "blocked");
+
+        Method emit = mEventEmitterEmit;
+        if (emit == null || !emit.getDeclaringClass().isInstance(emitter)) {
+            emit = emitter.getClass().getMethod("emit", String.class, Object.class);
+            emit.setAccessible(true);
+            mEventEmitterEmit = emit;
+        }
+        emit.invoke(emitter, "didCompleteNetworkResponse", args);
+    }
+
+    // ===================== 开屏广告缓存（本地） =====================
+
+    private void hookSplashAdPreference(ClassLoader cl, Map<String, Class<?>> cache) {
         tryHook("SplashAdPreference.getShowSplashAdItem", () -> {
-            Class<?> clazz = Class.forName("com.xiaomi.fitness.login.ad.SplashAdPreference", true, cl);
+            Class<?> clazz = loadClass(cl, cache, "com.xiaomi.fitness.login.ad.SplashAdPreference");
             Method m = clazz.getDeclaredMethod("getShowSplashAdItem");
             m.setAccessible(true);
             hook(m).intercept(chain -> {
-                if (!Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_SPLASH)) {
+                if (!isEnabled(FLAG_SPLASH)) {
                     return chain.proceed();
                 }
                 if (debugLog()) {
@@ -284,45 +929,25 @@ public class AdAwayModule extends XposedModule {
 
     // ===================== 我的 tab：VIP 会员卡 =====================
 
-    /**
-     * VIP 会员卡双保险：
-     * 1) 数据层：MembershipHelperImpl.getPaymentsPromotion/getOperationConfig/getVipInfo
-     *    在开启时返回 null（注意 MembershipHelper 是接口，必须 hook 实现类）。
-     * 2) 源头开关：IWebSyncKt.getSHOW_AIDONG_PAYMENT_ENTRANCE → false，
-     *    MineV4ViewModel.freshItemList() 不 addVipItem()，RN 不渲染会员卡。
-     * 3) UI 兜底：MineVipView.onAttachedToWindow 后 GONE。
-     * （「我的」页支付宝碰一碰会员广告卡已还原不再处理：RN 渲染 Java 侧无法根治，
-     * 且此前处理引入了布局问题。）
-     */
-    private void hookMemberVip(ClassLoader cl) throws Throwable {
+    private void hookMemberVip(ClassLoader cl, Map<String, Class<?>> cache) throws Throwable {
         String helper = "com.xiaomi.fitness.membership.impl.MembershipHelperImpl";
-        Class<?> cont = Class.forName("kotlin.coroutines.Continuation", true, cl);
+        Class<?> cont = loadClass(cl, cache, "kotlin.coroutines.Continuation");
 
-        hookSuspendReturnNull(cl, helper, "getPaymentsPromotion",
-                Prefs.KEY_ENABLE_MINE_VIP, cont);
-        hookSuspendReturnNull(cl, helper, "getOperationConfig",
-                Prefs.KEY_ENABLE_MINE_VIP, cont);
-        hookSuspendReturnNull(cl, helper, "getVipInfo",
-                Prefs.KEY_ENABLE_MINE_VIP, boolean.class, cont);
+        hookSuspendReturnNull(cl, cache, helper, "getPaymentsPromotion", FLAG_MINE_VIP, cont);
+        hookSuspendReturnNull(cl, cache, helper, "getOperationConfig", FLAG_MINE_VIP, cont);
+        hookSuspendReturnNull(cl, cache, helper, "getVipInfo", FLAG_MINE_VIP, boolean.class, cont);
 
-        hookAidongVipEntrance(cl);
-        hookMineVipGone(cl);
+        hookAidongVipEntrance(cl, cache);
+        hookMineVipGone(cl, cache);
     }
 
-    /**
-     * 「我的」tab VIP 会员卡（RN 渲染）的源头开关。
-     * MineV4ViewModel.freshItemList() 中：
-     *   if (whetherToShowAidongPaymentEntrance()) addVipItem();
-     * whetherToShowAidongPaymentEntrance() 依赖
-     * IWebSyncKt.getSHOW_AIDONG_PAYMENT_ENTRANCE()（静态字段）。
-     */
-    private void hookAidongVipEntrance(ClassLoader cl) throws Throwable {
+    private void hookAidongVipEntrance(ClassLoader cl, Map<String, Class<?>> cache) {
         tryHook("IWebSyncKt.getSHOW_AIDONG_PAYMENT_ENTRANCE", () -> {
-            Class<?> clazz = Class.forName("com.xiaomi.fitness.mine.export.IWebSyncKt", true, cl);
+            Class<?> clazz = loadClass(cl, cache, "com.xiaomi.fitness.mine.export.IWebSyncKt");
             Method m = clazz.getDeclaredMethod("getSHOW_AIDONG_PAYMENT_ENTRANCE");
             m.setAccessible(true);
             hook(m).intercept(chain -> {
-                if (!Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_MINE_VIP)) {
+                if (!isEnabled(FLAG_MINE_VIP)) {
                     return chain.proceed();
                 }
                 if (debugLog()) {
@@ -334,65 +959,75 @@ public class AdAwayModule extends XposedModule {
 
         // 防 JS 把开关写回 true
         tryHook("IWebSyncKt.setSHOW_AIDONG_PAYMENT_ENTRANCE", () -> {
-            Class<?> clazz = Class.forName("com.xiaomi.fitness.mine.export.IWebSyncKt", true, cl);
+            Class<?> clazz = loadClass(cl, cache, "com.xiaomi.fitness.mine.export.IWebSyncKt");
             Method m = clazz.getDeclaredMethod("setSHOW_AIDONG_PAYMENT_ENTRANCE", boolean.class);
             m.setAccessible(true);
-            hook(m).intercept(chain -> null);
+            hook(m).intercept(chain -> {
+                if (!isEnabled(FLAG_MINE_VIP)) {
+                    return chain.proceed();
+                }
+                return null;
+            });
         });
 
-        // RN 头部会员卡：阻止 ViewModel LiveData 被填充（m519getVipInfo / m518getVipConfig）
-        tryHook("MineV4ViewModel vip fill", () -> {
-            Class<?> clazz = Class.forName("com.xiaomi.fitness.mine.v4.MineV4ViewModel", true, cl);
-            for (String name : new String[]{"m519getVipInfo", "m518getVipConfig"}) {
-                final String methodName = name;
-                tryHook("MineV4ViewModel." + methodName, () -> {
-                    Method m = clazz.getDeclaredMethod(methodName);
-                    m.setAccessible(true);
-                    hook(m).intercept(chain -> {
-                        if (!Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_MINE_VIP)) {
+        // 3.62.0 修复：废弃 JADX 伪名 m519getVipInfo / m518getVipConfig，
+        // 遍历 getDeclaredMethods() 匹配零参 getVipInfo / getVipConfig：
+        // void 返回值 → 拦截拉取返回 null；非 void → 返回静态空 LiveData 单例。
+        tryHook("MineV4ViewModel vip methods", () -> {
+            Class<?> clazz = loadClass(cl, cache, "com.xiaomi.fitness.mine.v4.MineV4ViewModel");
+            int matched = 0;
+            for (Method cand : clazz.getDeclaredMethods()) {
+                String name = cand.getName();
+                if ((!"getVipInfo".equals(name) && !"getVipConfig".equals(name))
+                        || cand.getParameterTypes().length != 0) {
+                    continue;
+                }
+                final Method target = cand;
+                final boolean isVoid = cand.getReturnType() == void.class;
+                final String desc = "MineV4ViewModel." + name + (isVoid ? "()V" : "()->LiveData");
+                tryHook(desc, () -> {
+                    target.setAccessible(true);
+                    hook(target).intercept(chain -> {
+                        if (!isEnabled(FLAG_MINE_VIP)) {
                             return chain.proceed();
                         }
                         if (debugLog()) {
-                            log(Log.INFO, TAG, "vip liveData fill blocked: " + methodName);
+                            log(Log.INFO, TAG, (isVoid ? "vip fill blocked: " : "vip getter emptied: ") + name);
                         }
-                        return null;
+                        return isVoid ? null : emptyLiveData();
                     });
                 });
+                matched++;
             }
-        });
-
-        // RN 头部会员卡：getVipConfig()/getVipInfo() getter 返回空 LiveData，
-        // 切断 JS 观察到的数据（含缓存），使 JS 拿到 null 无 VIP 内容可渲染
-        tryHook("MineV4ViewModel vip getters", () -> {
-            Class<?> clazz = Class.forName("com.xiaomi.fitness.mine.v4.MineV4ViewModel", true, cl);
-            String[] getters = {"getVipConfig", "getVipInfo"};
-            for (String name : getters) {
-                final String methodName = name;
-                tryHook("MineV4ViewModel." + methodName + " (empty LiveData)", () -> {
-                    Method m = clazz.getDeclaredMethod(methodName);
-                    m.setAccessible(true);
-                    hook(m).intercept(chain -> {
-                        if (!Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_MINE_VIP)) {
-                            return chain.proceed();
-                        }
-                        if (debugLog()) {
-                            log(Log.INFO, TAG, "vip liveData getter emptied: " + methodName);
-                        }
-                        return new androidx.lifecycle.MutableLiveData<>();
-                    });
-                });
+            if (matched == 0) {
+                log(Log.WARN, TAG, "MineV4ViewModel: no zero-arg getVipInfo/getVipConfig found");
             }
         });
     }
 
-    private void hookSuspendReturnNull(ClassLoader cl, String clsName, String methodName,
-                                       String prefsKey, Class<?>... paramTypes) throws Throwable {
+    private void hookSuspendReturnNull(ClassLoader cl, Map<String, Class<?>> cache,
+                                       String clsName, String methodName,
+                                       int flag, Class<?>... paramTypes) {
         tryHook(clsName + "." + methodName, () -> {
-            Class<?> clazz = Class.forName(clsName, true, cl);
-            Method m = clazz.getDeclaredMethod(methodName, paramTypes);
+            Class<?> clazz = loadClass(cl, cache, clsName);
+            Method m = null;
+            try {
+                m = clazz.getDeclaredMethod(methodName, paramTypes);
+            } catch (NoSuchMethodException e) {
+                for (Method cand : clazz.getDeclaredMethods()) {
+                    if (methodName.equals(cand.getName())
+                            && cand.getParameterTypes().length == paramTypes.length) {
+                        m = cand;
+                        break;
+                    }
+                }
+                if (m == null) {
+                    throw e;
+                }
+            }
             m.setAccessible(true);
             hook(m).intercept(chain -> {
-                if (!Prefs.enabled(mPrefs, prefsKey)) {
+                if (!isEnabled(flag)) {
                     return chain.proceed();
                 }
                 if (debugLog()) {
@@ -403,19 +1038,14 @@ public class AdAwayModule extends XposedModule {
         });
     }
 
-    /**
-     * UI 兜底：MineVipView.onAttachedToWindow 后 GONE。
-     * （还原为原始单保险；此前尝试构造器 GONE + setVip* 拦截等多重防线，
-     *  因 RN 渲染链路在 Java 侧不可根治且引入了布局问题，已全部移除。）
-     */
-    private void hookMineVipGone(ClassLoader cl) throws Throwable {
+    private void hookMineVipGone(ClassLoader cl, Map<String, Class<?>> cache) {
         tryHook("MineVipView.onAttachedToWindow", () -> {
-            Class<?> clazz = Class.forName("com.xiaomi.fitness.mine.vip.MineVipView", true, cl);
+            Class<?> clazz = loadClass(cl, cache, "com.xiaomi.fitness.mine.vip.MineVipView");
             Method m = clazz.getDeclaredMethod("onAttachedToWindow");
             m.setAccessible(true);
             hook(m).intercept(chain -> {
                 chain.proceed();
-                if (!Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_MINE_VIP)) {
+                if (!isEnabled(FLAG_MINE_VIP)) {
                     return null;
                 }
                 try {
@@ -433,128 +1063,104 @@ public class AdAwayModule extends XposedModule {
 
     // ===================== 我的 tab：健康问诊卡 =====================
 
-    /**
-     * 健康问诊数据链：MineFragmentV4.onHiddenChanged → MineV4ViewModel.getDoctorDataResult()
-     * → DoctorDataRepository.getDoctorDataResult() → DoctorDataRequest.getDoctorDataResult()（suspend）
-     * → DoctorService 网络请求 → doctorDataResultLiveData。
-     * hook DoctorDataRequest 具体实现类（非抽象），返回 null 则上层 LiveData 收不到数据，
-     * RN 问诊卡无数据可渲染。
-     */
-    private void hookMineDoctor(ClassLoader cl) throws Throwable {
-        Class<?> cont = Class.forName("kotlin.coroutines.Continuation", true, cl);
-        hookSuspendReturnNull(cl, "com.xiaomi.fitness.mine.doctor.DoctorDataRequest",
-                "getDoctorDataResult", Prefs.KEY_ENABLE_MINE_DOCTOR, cont);
+    private void hookMineDoctor(ClassLoader cl, Map<String, Class<?>> cache) throws Throwable {
+        Class<?> cont = loadClass(cl, cache, "kotlin.coroutines.Continuation");
+        hookSuspendReturnNull(cl, cache, "com.xiaomi.fitness.mine.doctor.DoctorDataRequest",
+                "getDoctorDataResult", FLAG_MINE_DOCTOR, cont);
 
-        // 双保险：MineV4ViewModel.getDoctorDataResult() no-op（不再 launch 协程）
         tryHook("MineV4ViewModel.getDoctorDataResult", () -> {
-            Class<?> clazz = Class.forName("com.xiaomi.fitness.mine.v4.MineV4ViewModel", true, cl);
+            Class<?> clazz = loadClass(cl, cache, "com.xiaomi.fitness.mine.v4.MineV4ViewModel");
             Method m = clazz.getDeclaredMethod("getDoctorDataResult");
             m.setAccessible(true);
             hook(m).intercept(chain -> {
-                if (!Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_MINE_DOCTOR)) {
+                if (!isEnabled(FLAG_MINE_DOCTOR)) {
                     return chain.proceed();
                 }
                 return null;
             });
 
-            // 三保险：getDoctorDataResultLiveData() getter 返回空 LiveData（切断 JS 观察源）
             Method m2 = clazz.getDeclaredMethod("getDoctorDataResultLiveData");
             m2.setAccessible(true);
             hook(m2).intercept(chain -> {
-                if (!Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_MINE_DOCTOR)) {
+                if (!isEnabled(FLAG_MINE_DOCTOR)) {
                     return chain.proceed();
                 }
                 if (debugLog()) {
                     log(Log.INFO, TAG, "doctor liveData getter emptied");
                 }
-                return new androidx.lifecycle.MutableLiveData<>();
+                return emptyLiveData();
             });
         });
     }
 
-    // ===================== RN「我的」页视图树扫描兜底 =====================
+    // ===================== RN「我的」页与运动页视图扫描 =====================
 
-    /**
-     * 「我的」页是 RN（YRN）渲染，VIP 卡/问诊卡由 JS 模板绘制，Java 数据层 hook
-     * 无法阻止模板本身。此方案 hook MineFragmentV4.onViewCreated（RN 页挂载），
-     * 延迟扫描其视图树：找到命中广告文案的 TextView，隐藏其整行容器。
-     *
-     * 命中关键词按开关拆分：VIP 卡文案（开-即/会员/问诊/表盘 等命中任一即隐藏所在行）。
-     */
-    private void hookMineFragmentV4ViewScan(ClassLoader cl) throws Throwable {
+    private void hookMineFragmentV4ViewScan(ClassLoader cl, Map<String, Class<?>> cache) {
         tryHook("MineFragmentV4.onViewCreated (view scan)", () -> {
-            Class<?> clazz = Class.forName("com.xiaomi.fitness.mine.v4.MineFragmentV4", true, cl);
+            Class<?> clazz = loadClass(cl, cache, "com.xiaomi.fitness.mine.v4.MineFragmentV4");
             Method m = clazz.getDeclaredMethod("onViewCreated", View.class, Bundle.class);
             m.setAccessible(true);
             hook(m).intercept(chain -> {
                 Object result = chain.proceed();
-                // RN 视图树异步构建，延迟多次扫描
                 final View root = (View) chain.getArg(0);
-                if (root != null) {
-                    scheduleRepeat(root, 0, "view scan error", this::scanAndHideInternal);
+                if (root != null && (isEnabled(FLAG_MINE_VIP) || isEnabled(FLAG_MINE_DOCTOR))) {
+                    watchView(root, "mine view scan error", RN_WATCH_TIMEOUT_MS, this::scanAndHideMineRoot);
                 }
-                // 表盘导出备份触发：开"我的"页即扫一次缓存（schedule 内自带开关门控）
+                // 表盘导出备份触发：开"我的"页即在后台线程扫一次缓存
                 scheduleExportScan();
                 return result;
             });
         });
     }
 
-    /**
-     * 运动页（SportTabV4Fragment，YRN RN 页面）「训练指标」以下运营卡片：
-     * 运动团 / 活动推荐（线上赛/奖牌赛等）由 JS 渲染，复用逐层上卷扫描。
-     */
-    private void hookSportTabViewScan(ClassLoader cl) throws Throwable {
+    private void hookSportTabViewScan(ClassLoader cl, Map<String, Class<?>> cache) {
         tryHook("SportTabV4Fragment.onViewCreated (view scan)", () -> {
-            Class<?> clazz = Class.forName("com.xiaomi.fitness.sport.sporttab.SportTabV4Fragment", true, cl);
+            Class<?> clazz = loadClass(cl, cache, "com.xiaomi.fitness.sport.sporttab.SportTabV4Fragment");
             Method m = clazz.getDeclaredMethod("onViewCreated", View.class, Bundle.class);
             m.setAccessible(true);
             hook(m).intercept(chain -> {
                 Object result = chain.proceed();
                 final View root = (View) chain.getArg(0);
-                if (root != null) {
-                    mSportScrollRoot = root;
-                    scheduleRepeat(root, 0, "sport view scan error", this::scanAndHideSportInternal);
+                if (root != null && isEnabled(FLAG_SPORT_CARDS)) {
+                    watchView(root, "sport view scan error", RN_WATCH_TIMEOUT_MS,
+                            r -> scanAndHideSportInternal(r, r) ? SCAN_HIT_CONTINUE : SCAN_MISS);
                 }
                 return result;
             });
         });
     }
 
-    /** 已处理的卡片容器（identityHashCode 去重，防止重复上移；同步容器，扫描跑在主线程也防并发） */
-    private final Set<String> handledCards =
-            Collections.synchronizedSet(new HashSet<>());
-
-    /** aqContainer 资源 id（首次扫描时按包名解析，避免异常） */
+    /** aqContainer 资源 id（首次扫描时按包名解析） */
     private int mAqContainerResId;
 
     /**
      * 运动页锚点策略：找到「训练指标」文本，其所在行之后的所有兄弟（运动团/活动推荐
-     * 运营区）整体 GONE，并清空兄弟占位；训练指标以上的正常内容（运动记录/体能状态）保留。
+     * 运营区）整体 GONE；命中并禁用滚动后返回 true 停止重复扫描。
      */
-    private void scanAndHideSportInternal(View v) {
-        if (v == null) {
-            return;
+    private boolean scanAndHideSportInternal(View root, View v) {
+        if (v == null || v.getVisibility() == View.GONE || !isEnabled(FLAG_SPORT_CARDS)) {
+            return false;
         }
         if (v instanceof TextView) {
-            String text = ((TextView) v).getText().toString();
-            if (text != null && text.contains("训练指标")) {
-                hideBelowAnchor(v);
+            if (csContains(((TextView) v).getText(), "训练指标")) {
+                return hideBelowAnchor(root, v);
             }
-            return;
+            return false;
         }
         if (v instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) v;
             for (int i = 0; i < vg.getChildCount(); i++) {
-                scanAndHideSportInternal(vg.getChildAt(i));
+                if (scanAndHideSportInternal(root, vg.getChildAt(i))) {
+                    return true;
+                }
             }
         }
+        return false;
     }
 
-    /** 找到锚点行容器，GONE 其所在内容列中位于其后的所有兄弟 */
-    private void hideBelowAnchor(View anchorText) {
+    /** 找到锚点行容器，GONE 其所在内容列中位于其后的所有兄弟，并禁用滚动（命中后打标停扫） */
+    private boolean hideBelowAnchor(View root, View anchorText) {
         try {
-            // 找锚点所在行容器（高度 ≤ 220 的最近父）
             View row = anchorText;
             ViewParent pp = anchorText.getParent();
             if (pp instanceof ViewGroup) {
@@ -563,9 +1169,7 @@ public class AdAwayModule extends XposedModule {
                     row = pvg;
                 }
             }
-            // 逐层上溯，记录路径；内容列 = 第一个高度 >= 1200 的容器
             ViewGroup contentCol = null;
-            View childInCol = row;
             ViewParent p = row.getParent();
             while (p instanceof ViewGroup) {
                 ViewGroup pv = (ViewGroup) p;
@@ -573,27 +1177,22 @@ public class AdAwayModule extends XposedModule {
                     contentCol = pv;
                     break;
                 }
-                childInCol = pv; // 记录当前层子节点（相对上一层的）
                 p = pv.getParent();
             }
             if (contentCol == null) {
-                // 找不到内容列，退化：隐藏行并上移
-                String key = Integer.toHexString(System.identityHashCode(row));
-                if (!handledCards.contains(key)) {
-                    handledCards.add(key);
+                if (!isHandled(row)) {
+                    markHandled(row);
                     row.setVisibility(View.GONE);
                     shiftSiblingsAfter(row);
                 }
-                return;
+                return false;
             }
-            // 若锚点行就是内容列的直接子，用之；否则用最近的非内容列祖先
             View target = row;
             ViewParent tp = row.getParent();
             while (tp != contentCol && tp instanceof ViewGroup) {
                 target = (View) tp;
                 tp = tp.getParent();
             }
-            // 从 target（含）之后的所有兄弟全部 GONE
             boolean after = false;
             int gone = 0;
             for (int i = 0; i < contentCol.getChildCount(); i++) {
@@ -604,79 +1203,107 @@ public class AdAwayModule extends XposedModule {
                 }
                 if (after && child.getVisibility() != View.GONE) {
                     child.setVisibility(View.GONE);
+                    markHandled(child);
                     gone++;
                 }
             }
-            log(Log.INFO, TAG, "sport anchor: hidden below 训练指标, removed=" + gone);
-
-            // 内容移除后禁用页面滚动（RN 布局高度未重算，避免下滑到空白区）
-            disableSportScroll(mSportScrollRoot);
+            if (gone > 0) {
+                log(Log.INFO, TAG, "sport anchor: hidden below 训练指标, removed=" + gone);
+            }
+            disableSportScroll(root);
+            return gone > 0;
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "hideBelowAnchor error", t);
+            return false;
         }
     }
 
-    /** 运动页根视图（scan 时缓存，用于找 ReactScrollView） */
-    private View mSportScrollRoot;
+    /** 遍历视图树找 ReactScrollView 并禁用滚动；命中后在 root 打标停止重复扫描 */
+    private boolean disableSportScroll(View root) {
+        if (root == null) {
+            return false;
+        }
+        if (Boolean.TRUE.equals(root.getTag(TAG_SCROLL_DISABLED))) {
+            return true;
+        }
+        boolean found = disableSportScrollDfs(root);
+        if (found) {
+            root.setTag(TAG_SCROLL_DISABLED, Boolean.TRUE);
+        }
+        return found;
+    }
 
-    /** 遍历视图树找 ReactScrollView 并禁用滚动 */
-    private void disableSportScroll(View root) {
+    private boolean disableSportScrollDfs(View v) {
         try {
-            if (root == null) {
-                return;
+            if (v == null || v.getVisibility() == View.GONE) {
+                return false;
             }
-            if (root.getClass().getName().contains("ReactScrollView")
-                    || root.getClass().getName().contains("ReactHorizontalScrollView")) {
+            String clsName = v.getClass().getName();
+            if (clsName.contains("ReactScrollView") || clsName.contains("ReactHorizontalScrollView")) {
                 try {
-                    Method m = root.getClass().getMethod("setScrollEnabled", boolean.class);
-                    m.invoke(root, false);
-                    log(Log.INFO, TAG, "scroll disabled: " + root.getClass().getSimpleName());
+                    Method m = mSetScrollEnabled;
+                    if (m == null || !m.getDeclaringClass().isInstance(v)) {
+                        m = v.getClass().getMethod("setScrollEnabled", boolean.class);
+                        m.setAccessible(true);
+                        mSetScrollEnabled = m;
+                    }
+                    m.invoke(v, false);
+                    log(Log.INFO, TAG, "scroll disabled: " + v.getClass().getSimpleName());
+                    return true;
                 } catch (Throwable t) {
                     log(Log.ERROR, TAG, "setScrollEnabled fail", t);
+                    return false;
                 }
-                return;
             }
-            if (root instanceof ViewGroup) {
-                ViewGroup vg = (ViewGroup) root;
+            if (v instanceof ViewGroup) {
+                ViewGroup vg = (ViewGroup) v;
                 for (int i = 0; i < vg.getChildCount(); i++) {
-                    disableSportScroll(vg.getChildAt(i));
+                    if (disableSportScrollDfs(vg.getChildAt(i))) {
+                        return true;
+                    }
                 }
             }
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "disableSportScroll error", t);
         }
+        return false;
     }
 
-    private void scanAndHideInternal(View v) {
-        if (v == null) {
-            return;
+    private int scanAndHideMineRoot(View root) {
+        boolean vipOn = isEnabled(FLAG_MINE_VIP);
+        boolean doctorOn = isEnabled(FLAG_MINE_DOCTOR);
+        if (!vipOn && !doctorOn) {
+            return SCAN_DONE;
+        }
+        return scanAndHideInternal(root, vipOn, doctorOn) ? SCAN_HIT_CONTINUE : SCAN_MISS;
+    }
+
+    private boolean scanAndHideInternal(View v, boolean vipOn, boolean doctorOn) {
+        if (v == null || v.getVisibility() == View.GONE) {
+            return false;
         }
         if (v instanceof TextView) {
-            String text = ((TextView) v).getText().toString();
-            if (text != null && text.length() > 0 && isAdText(text)) {
-                hideCardContaining(v, text);
+            CharSequence cs = ((TextView) v).getText();
+            if (cs != null && cs.length() > 0 && isAdText(cs, vipOn, doctorOn)) {
+                hideCardContaining(v, cs, vipOn, doctorOn);
+                return true;
             }
-            return; // TextView 无子视图
+            return false;
         }
+        boolean hit = false;
         if (v instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) v;
             for (int i = 0; i < vg.getChildCount(); i++) {
-                scanAndHideInternal(vg.getChildAt(i));
+                if (scanAndHideInternal(vg.getChildAt(i), vipOn, doctorOn)) {
+                    hit = true;
+                }
             }
         }
+        return hit;
     }
 
-    /**
-     * 逐层上卷隐藏广告卡片：
-     * 1. 从命中文案的 TextView 出发，先 GONE 其行容器；
-     * 2. 若行容器的父容器不含「正常文案」（广告文本+图标等中性节点不算），则 GONE 父容器，
-     *    继续上卷——这样问诊卡的外层框体也会被整体移除；
-     * 3. 每 GONE 一层，把该层之后的所有兄弟节点按序号上移填补空白。
-     * 同一层用 identityHashCode 去重。
-     */
-    private void hideCardContaining(View textView, String text) {
+    private void hideCardContaining(View textView, CharSequence text, boolean vipOn, boolean doctorOn) {
         try {
-            // 起始节点：文案所属行容器（高度 ≤ 220 的最近父）
             View row = textView;
             ViewParent pp = textView.getParent();
             if (pp instanceof ViewGroup) {
@@ -685,54 +1312,52 @@ public class AdAwayModule extends XposedModule {
                     row = pvg;
                 }
             }
-            collapseUp(row, text);
+            collapseUp(row, text, vipOn, doctorOn);
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "hideCardContaining error", t);
         }
     }
 
     /** 逐层上卷：GONE 当前节点 → 上移兄弟 → 若父容器无正常文案则继续上卷 */
-    private void collapseUp(View node, String text) {
-        String key = Integer.toHexString(System.identityHashCode(node));
-        if (handledCards.contains(key)) {
+    private void collapseUp(View node, CharSequence text, boolean vipOn, boolean doctorOn) {
+        if (isHandled(node)) {
             return;
         }
         if (node.getVisibility() == View.GONE) {
-            handledCards.add(key);
+            markHandled(node);
             return;
         }
-        handledCards.add(key);
+        markHandled(node);
         node.setVisibility(View.GONE);
-        log(Log.INFO, TAG, "hidden: " + text.substring(0, Math.min(20, text.length()))
+        log(Log.INFO, TAG, "hidden: " + previewText(text)
                 + " layer=" + node.getClass().getSimpleName() + " (h=" + node.getHeight() + ")");
         shiftSiblingsAfter(node);
 
         ViewParent p = node.getParent();
         if (p instanceof ViewGroup) {
             ViewGroup parent = (ViewGroup) p;
-            // 父容器已无正常文案 → 继续上卷（整卡移除）
-            if (!containsNormalText(parent)) {
-                collapseUp(parent, text);
+            if (!containsNormalText(parent, vipOn, doctorOn)) {
+                collapseUp(parent, text, vipOn, doctorOn);
             }
         }
     }
 
     /** 该视图（含后代）是否包含「正常文案」（非广告的文本） */
-    private boolean containsNormalText(View v) {
-        if (v.getVisibility() == View.GONE) {
-            return false; // 已隐藏的不算
+    private boolean containsNormalText(View v, boolean vipOn, boolean doctorOn) {
+        if (v == null || v.getVisibility() == View.GONE) {
+            return false;
         }
         if (v instanceof TextView) {
-            String t = ((TextView) v).getText().toString();
+            CharSequence t = ((TextView) v).getText();
             if (t == null || t.length() == 0) {
                 return false;
             }
-            return !isAdText(t);
+            return !isAdText(t, vipOn, doctorOn);
         }
         if (v instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) v;
             for (int i = 0; i < vg.getChildCount(); i++) {
-                if (containsNormalText(vg.getChildAt(i))) {
+                if (containsNormalText(vg.getChildAt(i), vipOn, doctorOn)) {
                     return true;
                 }
             }
@@ -749,6 +1374,9 @@ public class AdAwayModule extends XposedModule {
             }
             ViewGroup vg = (ViewGroup) p;
             int h = goneView.getHeight();
+            if (h <= 0) {
+                return;
+            }
             boolean after = false;
             for (int i = 0; i < vg.getChildCount(); i++) {
                 View child = vg.getChildAt(i);
@@ -768,108 +1396,140 @@ public class AdAwayModule extends XposedModule {
         }
     }
 
-    /** 广告文案关键词（VIP 卡 + 问诊卡） */
-    private boolean isAdText(String text) {
-        if (Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_MINE_VIP)) {
-            if (text.contains("立即开通") || text.contains("小米运动健康会员")
-                    || text.contains("全量表盘") || text.contains("专业健康管家")
-                    || text.contains("总有一款让您满心欢喜")) {
+    /** 广告文案关键词（VIP 卡 + 问诊卡），零分配匹配 */
+    private boolean isAdText(CharSequence text, boolean vipOn, boolean doctorOn) {
+        if (vipOn) {
+            if (csContains(text, "立即开通") || csContains(text, "小米运动健康会员")
+                    || csContains(text, "全量表盘") || csContains(text, "专业健康管家")
+                    || csContains(text, "总有一款让您满心欢喜")) {
                 return true;
             }
         }
-        if (Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_MINE_DOCTOR)) {
-            if (text.contains("健康问诊") || text.contains("公立医生在线问诊")
-                    || text.contains("开通会员立享公立医生")) {
+        if (doctorOn) {
+            if (csContains(text, "健康问诊") || csContains(text, "公立医生在线问诊")
+                    || csContains(text, "开通会员立享公立医生")) {
                 return true;
             }
         }
         return false;
     }
 
-    /**
-     * 运动轮播数据链：SportTabModel.loadBannerList → IBanner.getBannerListAsyncV1（回调式）
-     * → BannerImpl 内部 p1.getBannerList()（BannerResponseResultV1 已被总开关 hook 清空）。
-     * 因此运动轮播已被 BannerHook 覆盖；此处按运动开关单独 hook 回调入口，
-     * 使关闭运动开关时仅运动页恢复显示（其余 banner 页仍清空）。
-     */
-    private void hookSportBanner(ClassLoader cl) throws Throwable {
+    // ===================== 运动页轮播 Banner =====================
+
+    private void hookSportBanner(ClassLoader cl, Map<String, Class<?>> cache) {
         tryHook("BannerImpl sport banner", () -> {
-            Class<?> clazz = Class.forName("com.fitness.banner.export.BannerImpl", true, cl);
-            Class<?> fn = Class.forName("kotlin.jvm.functions.Function1", true, cl);
+            Class<?> clazz = loadClass(cl, cache, "com.fitness.banner.export.BannerImpl");
+            Class<?> fn = loadClass(cl, cache, "kotlin.jvm.functions.Function1");
+            try {
+                Method inv = fn.getMethod("invoke", Object.class);
+                inv.setAccessible(true);
+                mFunction1Invoke = inv;
+            } catch (Throwable t) {
+                log(Log.WARN, TAG, "cache Function1.invoke deferred: " + t.getMessage());
+            }
 
-            // 旧版运动页：getBannerListAsyncV1(BannerRequestParam, onSuccess, onFail)
-            hookAsyncV1(clazz, fn);
-            // V4 运动页（SportTabV4 fragment）：getBannerListAsyncV2(BannerRequestParamV2, onSuccess, onFail, netScope)
-            hookAsyncV2(clazz, fn);
+            hookAsyncV1(clazz, fn, cl, cache);
+            hookAsyncV2(clazz, fn, cl, cache);
         });
     }
 
-    private void hookAsyncV1(Class<?> clazz, Class<?> fn) throws Throwable {
+    private void hookAsyncV1(Class<?> clazz, Class<?> fn, ClassLoader cl, Map<String, Class<?>> cache) {
         tryHook("BannerImpl.getBannerListAsyncV1", () -> {
-            Class<?> reqV1 = Class.forName("com.fitness.banner.export.BannerRequestParam", true, clazz.getClassLoader());
-            Method m = clazz.getDeclaredMethod("getBannerListAsyncV1", reqV1, fn, fn);
+            Method m = null;
+            try {
+                Class<?> reqV1 = loadClass(cl, cache, "com.fitness.banner.export.BannerRequestParam");
+                m = clazz.getDeclaredMethod("getBannerListAsyncV1", reqV1, fn, fn);
+            } catch (NoSuchMethodException e) {
+                for (Method cand : clazz.getDeclaredMethods()) {
+                    if ("getBannerListAsyncV1".equals(cand.getName())
+                            && cand.getParameterTypes().length == 3) {
+                        m = cand;
+                        break;
+                    }
+                }
+                if (m == null) {
+                    throw e;
+                }
+            }
             m.setAccessible(true);
             hook(m).intercept(chain -> {
-                if (!Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_SPORT_BANNER)) {
+                if (!isEnabled(FLAG_SPORT_BANNER)) {
                     return chain.proceed();
                 }
-                Object onSuccess = chain.getArg(1);
-                if (onSuccess instanceof kotlin.jvm.functions.Function1) {
-                    ((kotlin.jvm.functions.Function1) onSuccess).invoke(Collections.emptyList());
-                }
+                invokeFunction1(chain.getArg(1), Collections.emptyList());
                 return null;
             });
         });
     }
 
-    private void hookAsyncV2(Class<?> clazz, Class<?> fn) throws Throwable {
+    private void hookAsyncV2(Class<?> clazz, Class<?> fn, ClassLoader cl, Map<String, Class<?>> cache) {
         tryHook("BannerImpl.getBannerListAsyncV2", () -> {
-            Class<?> reqV2 = Class.forName("com.fitness.banner.export.BannerRequestParamV2", true, clazz.getClassLoader());
-            Class<?> scope = Class.forName("kotlinx.coroutines.CoroutineScope", true, clazz.getClassLoader());
-            Method m = clazz.getDeclaredMethod("getBannerListAsyncV2", reqV2, fn, fn, scope);
+            Method m = null;
+            try {
+                Class<?> reqV2 = loadClass(cl, cache, "com.fitness.banner.export.BannerRequestParamV2");
+                Class<?> scope = loadClass(cl, cache, "kotlinx.coroutines.CoroutineScope");
+                m = clazz.getDeclaredMethod("getBannerListAsyncV2", reqV2, fn, fn, scope);
+            } catch (NoSuchMethodException e) {
+                for (Method cand : clazz.getDeclaredMethods()) {
+                    if ("getBannerListAsyncV2".equals(cand.getName())
+                            && cand.getParameterTypes().length == 4) {
+                        m = cand;
+                        break;
+                    }
+                }
+                if (m == null) {
+                    throw e;
+                }
+            }
             m.setAccessible(true);
             hook(m).intercept(chain -> {
-                if (!Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_SPORT_BANNER)) {
+                if (!isEnabled(FLAG_SPORT_BANNER)) {
                     return chain.proceed();
                 }
-                Object onSuccess = chain.getArg(1);
-                if (onSuccess instanceof kotlin.jvm.functions.Function1) {
-                    ((kotlin.jvm.functions.Function1) onSuccess).invoke(Collections.emptyList());
-                }
+                invokeFunction1(chain.getArg(1), Collections.emptyList());
                 return null;
             });
         });
     }
 
-    // ===================== 健康页问诊卡片（Q6-B / Q7-A） =====================
+    /** 跨 ClassLoader 反射调用宿主 Function1.invoke(Object)，替代 instanceof 强转 */
+    private void invokeFunction1(Object fnObj, Object arg) {
+        if (fnObj == null) {
+            return;
+        }
+        try {
+            Method inv = mFunction1Invoke;
+            if (inv == null || !inv.getDeclaringClass().isInstance(fnObj)) {
+                inv = fnObj.getClass().getMethod("invoke", Object.class);
+                inv.setAccessible(true);
+                mFunction1Invoke = inv;
+            }
+            inv.invoke(fnObj, arg);
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "Function1.invoke failed", t);
+        }
+    }
 
-    /**
-     * 数据层：让 PingAnHealthExtKt.bindOneBanner / bindTwoBanners 直接返回（不渲染卡片）。
-     * 目标 app 对海外/Play 渠道用户本来就不显示这张卡（isPlayChannel 分支 gone），
-     * 此处模拟该官方逻辑：hook 返回 null 即跳过原方法 → 卡片不上屏、不占位。
-     * 睡眠（dept 7）、心率（dept 0）、血氧（dept 3）、压力（dept 1）均经
-     * bindOneBanner$default → bindOneBanner，本钩全部门控；
-     * 压力页另有静态兜底内容，见 hookStressConsultCard。
-     */
-    private void hookPingAnConsult(ClassLoader cl) throws Throwable {
+    // ===================== 健康页问诊卡片 =====================
+
+    private void hookPingAnConsult(ClassLoader cl, Map<String, Class<?>> cache) {
         String clsName = "com.xiaomi.fitness.util.PingAnHealthExtKt";
         tryHook(clsName, () -> {
-            Class<?> clazz = Class.forName(clsName, true, cl);
-            Class<?> cardView = Class.forName("com.xiaomi.fitness.view.HealthBannerCardSetView", true, cl);
+            Class<?> clazz = loadClass(cl, cache, clsName);
+            Class<?> cardView = loadClass(cl, cache, "com.xiaomi.fitness.view.HealthBannerCardSetView");
             for (String name : new String[]{"bindOneBanner", "bindTwoBanners"}) {
                 final String methodName = name;
                 tryHook(clsName + "." + methodName, () -> {
                     Method m = clazz.getDeclaredMethod(methodName, cardView, int.class, String.class);
                     m.setAccessible(true);
                     hook(m).intercept(chain -> {
-                        if (!Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_ALL)
-                                || !Prefs.isEnabled(mPrefs, Prefs.KEY_ENABLE_HEALTH_CONSULT)) {
+                        if (!isEnabled(FLAG_HEALTH_CONSULT)) {
                             return chain.proceed();
                         }
                         if (debugLog()) {
                             log(Log.INFO, TAG, "consult card blocked: PingAnHealthExtKt." + methodName);
                         }
-                        return null; // 跳过原方法 → 卡片不渲染
+                        return null;
                     });
                 });
             }
@@ -877,47 +1537,33 @@ public class AdAwayModule extends XposedModule {
     }
 
     /**
-     * 视图层（兜底）：睡眠/心率页顶部「蚂蚁阿福 AI 解读」卡（AqView，血氧页无此卡）。
-     * AqView 无独立数据接口（内部 queryLastChat 拉聊天数据），Q6-B 决定整卡隐藏：
-     * - attach 时同步扫描（视图已存在但尚未 measure/draw → 第一帧即不可见，零闪现）；
-     * - 保留 800ms 轮询兜底（防异步重建/后续 visible）。
+     * 睡眠/心率页顶部「蚂蚁阿福 AI 解读」卡及睡眠原生卡：改用 findViewById(resId) O(1) 直达 + 事件驱动守护。
+     * SleepDayItemFragment 在 FLAG_HEALTH_CONSULT 或 FLAG_SLEEP_CARDS 任一开启时挂钩；
+     * HrmDayItemFragment 仅在 FLAG_HEALTH_CONSULT 开启时挂钩。
      */
-    private void hookAqViewHide(ClassLoader cl) throws Throwable {
-        String[] hosts = new String[]{
-                "com.xiaomi.fitness.health.sleep.ui.SleepDayItemFragment",
-                "com.xiaomi.fitness.health.hrm.HrmDayItemFragment"};
-        View[] roots = new View[hosts.length];
-        for (int i = 0; i < hosts.length; i++) {
-            final int idx = i;
-            final String host = hosts[i];
+    private void hookAqViewHide(ClassLoader cl, Map<String, Class<?>> cache) {
+        List<String> hosts = new ArrayList<>(2);
+        if (isEnabled(FLAG_HEALTH_CONSULT) || isEnabled(FLAG_SLEEP_CARDS)) {
+            hosts.add("com.xiaomi.fitness.health.sleep.ui.SleepDayItemFragment");
+        }
+        if (isEnabled(FLAG_HEALTH_CONSULT)) {
+            hosts.add("com.xiaomi.fitness.health.hrm.HrmDayItemFragment");
+        }
+        for (String host : hosts) {
+            final boolean isSleepHost = host.contains("Sleep");
             tryHook(host + ".onViewCreated (AqView hide)", () -> {
-                Class<?> clazz = Class.forName(host, true, cl);
+                Class<?> clazz = loadClass(cl, cache, host);
                 Method m = clazz.getDeclaredMethod("onViewCreated", View.class, Bundle.class);
                 m.setAccessible(true);
                 hook(m).intercept(chain -> {
                     Object result = chain.proceed();
                     View root = (View) chain.getArg(0);
                     if (root != null) {
-                        roots[idx] = root;
-                        // 首帧前隐藏：attach 回调发生在 measure/layout/draw 之前
-                        root.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-                            @Override
-                            public void onViewAttachedToWindow(View v) {
-                                try {
-                                    hideAqCard(v);
-                                    // 睡眠页底部研究/改善卡一并首帧隐藏
-                                    hideSleepCards(v);
-                                } catch (Throwable t) {
-                                    log(Log.ERROR, TAG, "AqView attach-hide error", t);
-                                }
-                            }
-
-                            @Override
-                            public void onViewDetachedFromWindow(View v) {
-                            }
+                        watchView(root, "AqView scan error", NATIVE_WATCH_TIMEOUT_MS, v -> {
+                            boolean aqDone = !isEnabled(FLAG_HEALTH_CONSULT) || hideAqCard(v);
+                            boolean sleepDone = !isSleepHost || !isEnabled(FLAG_SLEEP_CARDS) || hideSleepCards(v);
+                            return (aqDone && sleepDone) ? SCAN_DONE : SCAN_MISS;
                         });
-                        // 异步兜底
-                        scheduleRepeat(roots[idx], 0, "AqView scan error", this::hideAqCard);
                     }
                     return result;
                 });
@@ -925,117 +1571,58 @@ public class AdAwayModule extends XposedModule {
         }
     }
 
-    /** 遍历视图树，找 aqContainer（蚂蚁阿福 AI 解读卡容器）并 GONE。
-     * 注意：睡眠/心率页的 aqContainer 位于 LinearLayout 中，GONE 后父容器自动重排，
-     * 不能再调 shiftSiblingsAfter（会造成双重上移、内容顶进上方评分卡区域）。 */
-    private void hideAqCard(View v) {
-        if (v == null) {
-            return;
+    /** O(1) findViewById 直达 aqContainer 并 GONE */
+    private boolean hideAqCard(View root) {
+        if (root == null || !isEnabled(FLAG_HEALTH_CONSULT)) {
+            return true;
         }
-        if (v.getResources() != null && mAqContainerResId == 0) {
-            mAqContainerResId = v.getResources().getIdentifier("aqContainer", "id", v.getContext().getPackageName());
+        if (mAqContainerResId == 0 && root.getResources() != null) {
+            mAqContainerResId = root.getResources().getIdentifier(
+                    "aqContainer", "id", root.getContext().getPackageName());
         }
-        if (mAqContainerResId != 0 && v.getId() == mAqContainerResId) {
-            if (v.getVisibility() != View.GONE) {
-                String key = Integer.toHexString(System.identityHashCode(v));
-                if (!handledCards.contains(key)) {
-                    handledCards.add(key);
-                    v.setVisibility(View.GONE);
-                    log(Log.INFO, TAG, "AqView card hidden: aqContainer");
-                }
-            }
-            return; // 容器内无需继续扫描
+        if (mAqContainerResId == 0) {
+            return false;
         }
-        if (v instanceof ViewGroup) {
-            ViewGroup vg = (ViewGroup) v;
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                hideAqCard(vg.getChildAt(i));
-            }
+        View target = root.findViewById(mAqContainerResId);
+        if (target == null) {
+            return false;
         }
+        return goneOnce(target, "aqContainer");
     }
 
-    /**
-     * 压力页健康问诊卡入口（StressDayWeekMonthItemFragment 日/周/月同页已废弃，
-     * 实机该页是 RN，见 hookWeightPlanCard）：保留此备注，逻辑走 RN 统一扫描。
-     * 数据层 bindOneBanner 照拦（防个性化内容），静态兜底内容由视图层移除。
-     * 复用健康问诊总开关，不新增开关。
-     */
-    private void hideStressConsultRoot(View root) {
-        if (root == null) {
-            return;
-        }
-        // 页面门：只有含「了解压力」的页才是压力页（防「健康问诊」误伤别的 RN 页）
-        if (!subtreeHasText(root, "了解压力", 0, 30)) {
-            return;
-        }
-        hideStressConsultCard(root);
-    }
+    // ===================== 睡眠页研究/改善运营卡 =====================
 
-    /** 扫描压力页视图树，命中「健康问诊」标题即整卡移除 */
-    private void hideStressConsultCard(View v) {
-        if (v == null) {
-            return;
-        }
-        if (v instanceof TextView) {
-            CharSequence cs = ((TextView) v).getText();
-            String text = cs == null ? "" : cs.toString();
-            if (!text.isEmpty() && text.contains("健康问诊")
-                    && Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_HEALTH_CONSULT)) {
-                hideWholeCardByMarker(v, "健康问诊", STRESS_CONSULT_MARKER);
-            }
-            return; // TextView 无子视图
-        }
-        if (v instanceof ViewGroup) {
-            ViewGroup vg = (ViewGroup) v;
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                hideStressConsultCard(vg.getChildAt(i));
-            }
-        }
-    }
-
-    // ===================== 睡眠页研究/改善运营卡（Q1-A / Q2-A） =====================
-
-    /** healthSleepResearchLayoutSet / sleepInterfereLayout 资源 id（延时解析） */
     private int mSleepResearchResId;
     private int mSleepInterfereResId;
 
-    /**
-     * 睡眠页底部三张运营卡（睡眠呼吸暂停研究 / 睡眠健康研究 → healthSleepResearchLayoutSet，
-     * 睡眠改善计划 → sleepInterfereLayout）均位于 LinearLayout 内，GONE 后父容器自动重排。
-     * 1) hook setSleepHealthBanner：集合初始化后延时扫描隐藏两个容器；
-     * 2) hook updateSleepInterfereVisibility：阻止改善计划卡被重新显示。
-     */
-    private void hookSleepCards(ClassLoader cl) throws Throwable {
+    private void hookSleepCards(ClassLoader cl, Map<String, Class<?>> cache) {
         String clsName = "com.xiaomi.fitness.health.sleep.ui.SleepHealthBannerCardSetLayout";
         tryHook(clsName, () -> {
-            Class<?> clazz = Class.forName(clsName, true, cl);
+            Class<?> clazz = loadClass(cl, cache, clsName);
 
-            // setSleepHealthBanner(Integer) —— 集合数据绑定/显隐入口
             tryHook(clsName + ".setSleepHealthBanner", () -> {
                 Method m = clazz.getDeclaredMethod("setSleepHealthBanner", Integer.class);
                 m.setAccessible(true);
                 hook(m).intercept(chain -> {
                     Object result = chain.proceed();
                     Object self = chain.getThisObject();
-                    if (self instanceof View) {
-                        // 原方法内 visible(D)/(J) 已执行；同步 GONE（draw 在下一帧 → 首帧不可见）
-                        hideSleepCards((View) self);
-                        scheduleRepeat((View) self, 0, "sleep card scan error", this::hideSleepCards);
+                    if (self instanceof View && isEnabled(FLAG_SLEEP_CARDS)) {
+                        watchView((View) self, "sleep card scan error",
+                                NATIVE_WATCH_TIMEOUT_MS,
+                                v -> hideSleepCards(v) ? SCAN_DONE : SCAN_MISS);
                     }
                     return result;
                 });
             });
 
-            // updateSleepInterfereVisibility(boolean, Function0) —— 改善计划卡显隐
             tryHook(clsName + ".updateSleepInterfereVisibility", () -> {
-                Class<?> fn = Class.forName("kotlin.jvm.functions.Function0", true, cl);
+                Class<?> fn = loadClass(cl, cache, "kotlin.jvm.functions.Function0");
                 Method m = clazz.getDeclaredMethod("updateSleepInterfereVisibility", boolean.class, fn);
                 m.setAccessible(true);
                 hook(m).intercept(chain -> {
-                    if (!Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_SLEEP_CARDS)) {
+                    if (!isEnabled(FLAG_SLEEP_CARDS)) {
                         return chain.proceed();
                     }
-                    // 不执行原逻辑：改善计划卡保持/转为隐藏
                     if (debugLog()) {
                         log(Log.INFO, TAG, "sleepInterfere blocked (updateSleepInterfereVisibility)");
                     }
@@ -1045,142 +1632,442 @@ public class AdAwayModule extends XposedModule {
         });
     }
 
-    /** 扫描集合子树，GONE 研究卡容器与改善计划卡（LinearLayout 自动重排，不做手动 shift） */
-    private void hideSleepCards(View v) {
-        if (v == null) {
-            return;
+    /** O(1) findViewById 直达睡眠研究卡与改善计划卡容器并 GONE */
+    private boolean hideSleepCards(View root) {
+        if (root == null || !isEnabled(FLAG_SLEEP_CARDS)) {
+            return true;
         }
-        if (v.getResources() != null) {
+        if (root.getResources() != null) {
+            String pkg = root.getContext().getPackageName();
             if (mSleepResearchResId == 0) {
-                mSleepResearchResId = v.getResources().getIdentifier("healthSleepResearchLayoutSet", "id", v.getContext().getPackageName());
+                mSleepResearchResId = root.getResources().getIdentifier(
+                        "healthSleepResearchLayoutSet", "id", pkg);
             }
             if (mSleepInterfereResId == 0) {
-                mSleepInterfereResId = v.getResources().getIdentifier("sleepInterfereLayout", "id", v.getContext().getPackageName());
+                mSleepInterfereResId = root.getResources().getIdentifier(
+                        "sleepInterfereLayout", "id", pkg);
             }
         }
-        if (mSleepResearchResId != 0 && v.getId() == mSleepResearchResId) {
-            goneOnce(v, "sleep research card");
-            return;
-        }
-        if (mSleepInterfereResId != 0 && v.getId() == mSleepInterfereResId) {
-            goneOnce(v, "sleep interfere card");
-            return;
-        }
-        if (v instanceof ViewGroup) {
-            ViewGroup vg = (ViewGroup) v;
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                hideSleepCards(vg.getChildAt(i));
+        boolean hitResearch = false;
+        boolean hitInterfere = false;
+        if (mSleepResearchResId != 0) {
+            View v = root.findViewById(mSleepResearchResId);
+            if (v != null) {
+                hitResearch = goneOnce(v, "sleep research card");
             }
         }
+        if (mSleepInterfereResId != 0) {
+            View v = root.findViewById(mSleepInterfereResId);
+            if (v != null) {
+                hitInterfere = goneOnce(v, "sleep interfere card");
+            }
+        }
+        return hitResearch && hitInterfere;
     }
 
-    /** GONE 一次并按 identityHashCode 去重（不 shift，LinearLayout 自动重排） */
-    private void goneOnce(View v, String what) {
+    /** GONE 一次并用 View.setTag 去重；若本次实际将其设为 GONE 或已处理则返回 true */
+    private boolean goneOnce(View v, String what) {
+        if (isHandled(v)) {
+            if (v.getVisibility() != View.GONE) {
+                v.setVisibility(View.GONE);
+            }
+            return true;
+        }
         if (v.getVisibility() == View.GONE) {
-            return;
+            return false; // 尚未被宿主显示，继续轻量守护以防异步置 VISIBLE
         }
-        String key = Integer.toHexString(System.identityHashCode(v));
-        if (handledCards.contains(key)) {
-            return;
-        }
-        handledCards.add(key);
+        markHandled(v);
         v.setVisibility(View.GONE);
         log(Log.INFO, TAG, "hidden: " + what + " (" + v.getClass().getSimpleName() + ")");
+        return true;
     }
 
-    // ===================== 体重页个性化减重方案卡 =====================
+    // ===================== YRNCFragment 按页面精准路由（P0 + 3.62.0 健康页兜底） =====================
+
+    private static final int YRN_ROUTE_NONE = 0;
+    private static final int YRN_ROUTE_HEALTH_TAB = 1;
+    private static final int YRN_ROUTE_WEIGHT = 2;
+    private static final int YRN_ROUTE_STRESS = 3;
+    private static final int YRN_ROUTE_SLEEP = 4;
+    private static final int YRN_ROUTE_GENERIC_DETAIL = 5;
 
     /**
-     * RN 页标题卡移除（体重页红框整卡 + 压力页问诊卡 + 睡眠页研究/改善卡）：
-     * 实机验证这几页都是 RN 页（WearableRNActivity/YRNCFragment），3.59.0 起
-     * 睡眠页也迁入 RN，原生 SleepDayItemFragment 等不再创建 → 原生钩静默失效。
-     * 钩 RN 宿主 onResume，按标题文本视图树扫描（标题各自只会出现在自家
-     * 页面；压力还加「了解压力」页面门，防止「健康问诊」四字误伤别的 RN 页），
-     * 命中后整卡移除（与「我的」页同一套 collapseUp）。
-     * 轮数 21 轮（约 16 秒）：卡片内容服务端晚到，9 轮可能扑空。
-     * 安装门控：相关开关任一开即装；运行时各扫各的开关。原生钩保留，
-     * 老版本仍走原生链路（失败隔离，互不干扰）。
+     * YRNCFragment.onResume 精准路由：
+     * - HealthTabRNFragment → 仅走健康页底部运营横幅视图兜底（0 体重/压力/睡眠扫描）
+     * - MineFragmentV4 / SportTabV4Fragment / Device 等非目标页 → 0 扫描
+     * - 体重 / 压力 / 睡眠 RN 页 → 按路由参数只跑对应 1 条规则；若参数不可区分则单趟统一扫描
+     * 全部走事件驱动 + 80ms 防抖 + 命中即停 + 15s 超时自毁 + detach 立即注销。
      */
-    private void hookWeightPlanCard(ClassLoader cl) throws Throwable {
-        tryHook("YRNCFragment.onResume (weight+stress+sleep scan)", () -> {
-            Class<?> clazz = Class.forName("com.xiaomi.yrn.controller.ui.YRNCFragment", true, cl);
+    private void hookYrnFragmentRoutes(ClassLoader cl, Map<String, Class<?>> cache) {
+        tryHook("YRNCFragment.onResume (routed RN scan)", () -> {
+            Class<?> clazz = loadClass(cl, cache, "com.xiaomi.yrn.controller.ui.YRNCFragment");
             Method m = clazz.getDeclaredMethod("onResume");
             m.setAccessible(true);
+
+            // 预缓存 Fragment.getView / getArguments
+            try {
+                Method gv = clazz.getMethod("getView");
+                gv.setAccessible(true);
+                mFragmentGetView = gv;
+            } catch (Throwable ignored) {
+                // 延迟解析
+            }
+            try {
+                Method ga = clazz.getMethod("getArguments");
+                ga.setAccessible(true);
+                mFragmentGetArguments = ga;
+            } catch (Throwable ignored) {
+                // 延迟解析
+            }
+
             hook(m).intercept(chain -> {
                 Object result = chain.proceed();
                 try {
                     Object frag = chain.getThisObject();
-                    Method getView = frag.getClass().getMethod("getView");
-                    View root = (View) getView.invoke(frag);
-                    if (root != null) {
-                        log(Log.INFO, TAG, "weight+stress+sleep scan started");
-                        scheduleRepeat(root, 0, "weight plan scan error",
-                                this::hideWeightPlanCard, 20);
-                        scheduleRepeat(root, 0, "stress consult scan error",
-                                this::hideStressConsultRoot, 20);
-                        scheduleRepeat(root, 0, "sleep research scan error",
-                                this::hideSleepResearchCard, 20);
+                    if (frag == null) {
+                        return result;
+                    }
+                    int route = classifyYrnRoute(frag);
+                    if (route == YRN_ROUTE_NONE) {
+                        return result;
+                    }
+                    View root = invokeFragmentGetView(frag);
+                    if (root == null) {
+                        return result;
+                    }
+                    switch (route) {
+                        case YRN_ROUTE_HEALTH_TAB:
+                            if (isEnabled(FLAG_HEALTH_BANNER)) {
+                                final int[] anchorMisses = new int[1];
+                                watchView(root, "health banner fallback error",
+                                        RN_WATCH_TIMEOUT_MS,
+                                        r -> hideHealthBannerFallback(r, anchorMisses));
+                            }
+                            break;
+                        case YRN_ROUTE_WEIGHT:
+                            if (isEnabled(FLAG_WEIGHT_PLAN)) {
+                                watchView(root, "weight plan scan error",
+                                        RN_WATCH_TIMEOUT_MS,
+                                        r -> hideWeightPlanCard(r) ? SCAN_DONE : SCAN_MISS);
+                            }
+                            break;
+                        case YRN_ROUTE_STRESS:
+                            if (isEnabled(FLAG_HEALTH_CONSULT)) {
+                                watchView(root, "stress consult scan error",
+                                        RN_WATCH_TIMEOUT_MS,
+                                        r -> hideStressConsultRoot(r) ? SCAN_DONE : SCAN_MISS);
+                            }
+                            break;
+                        case YRN_ROUTE_SLEEP:
+                            if (isEnabled(FLAG_SLEEP_CARDS)) {
+                                watchView(root, "sleep research scan error",
+                                        RN_WATCH_TIMEOUT_MS,
+                                        r -> hideSleepResearchCard(r) ? SCAN_HIT_CONTINUE : SCAN_MISS);
+                            }
+                            break;
+                        case YRN_ROUTE_GENERIC_DETAIL:
+                            if (isEnabled(FLAG_WEIGHT_PLAN)
+                                    || isEnabled(FLAG_HEALTH_CONSULT)
+                                    || isEnabled(FLAG_SLEEP_CARDS)) {
+                                watchView(root, "RN detail scan error",
+                                        RN_WATCH_TIMEOUT_MS, this::scanDetailRnUnified);
+                            }
+                            break;
+                        default:
+                            break;
                     }
                 } catch (Throwable t) {
-                    log(Log.ERROR, TAG, "weight plan root failed", t);
+                    log(Log.ERROR, TAG, "YRNCFragment route error", t);
                 }
                 return result;
             });
         });
     }
 
-    /**
-     * 睡眠页研究/改善卡：健康研究（睡眠呼吸暂停研究/睡眠健康研究，暂无数据）
-     * + 睡眠改善计划（21 天）。标记取卡内稳定文案（免责声明「仅供参考」/
-     * 宣传语「21天」，不随数据变化；注意不用「健康研究」做标记——
-     * 「睡眠健康研究」标题本身就包含它，会误判为行容器）。
-     */
-    private void hideSleepResearchCard(View v) {
-        if (v == null) {
-            return;
+    private View invokeFragmentGetView(Object frag) throws Throwable {
+        Method gv = mFragmentGetView;
+        if (gv == null) {
+            gv = frag.getClass().getMethod("getView");
+            gv.setAccessible(true);
+            mFragmentGetView = gv;
         }
-        if (v instanceof TextView) {
-            CharSequence cs = ((TextView) v).getText();
-            String text = cs == null ? "" : cs.toString();
-            if (!text.isEmpty() && Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_SLEEP_CARDS)) {
-                if (text.equals("健康研究") || text.contains("睡眠呼吸暂停研究")
-                        || text.contains("睡眠健康研究")) {
-                    hideWholeCardByMarker(v, text, "仅供参考");
-                } else if (text.contains("睡眠改善计划")) {
-                    // 注意：正文是"21 天改善…"（半角空格），不是"21天"
-                    hideWholeCardByMarker(v, text, "改善您的睡眠");
+        Object v = gv.invoke(frag);
+        return v instanceof View ? (View) v : null;
+    }
+
+    private int classifyYrnRoute(Object frag) {
+        String clsName = frag.getClass().getName();
+        if ("com.xiaomi.fitness.homepage.HealthTabRNFragment".equals(clsName)) {
+            return YRN_ROUTE_HEALTH_TAB;
+        }
+        // 我的/运动已有专属 onViewCreated hook；设备/主页其他 Tab 非目标页 → 0 扫描
+        if (clsName.contains("MineFragment")
+                || clsName.contains("SportTab")
+                || clsName.contains("DeviceTab")
+                || clsName.contains("DeviceFragment")) {
+            return YRN_ROUTE_NONE;
+        }
+        // 尝试从 Fragment arguments 识别具体 RN 页面
+        try {
+            Method ga = mFragmentGetArguments;
+            if (ga == null) {
+                ga = frag.getClass().getMethod("getArguments");
+                ga.setAccessible(true);
+                mFragmentGetArguments = ga;
+            }
+            Object argsObj = ga.invoke(frag);
+            if (argsObj instanceof Bundle) {
+                String info = argsObj.toString().toLowerCase(Locale.ROOT);
+                if (info.contains("weight") || info.contains("body_composition")) {
+                    return YRN_ROUTE_WEIGHT;
+                }
+                if (info.contains("stress") || info.contains("pressure")) {
+                    return YRN_ROUTE_STRESS;
+                }
+                if (info.contains("sleep")) {
+                    return YRN_ROUTE_SLEEP;
+                }
+                if (info.contains("mine") || info.contains("sport") || info.contains("device")) {
+                    return YRN_ROUTE_NONE;
                 }
             }
-            return; // TextView 无子视图
+        } catch (Throwable ignored) {
+            // 读取参数失败则回退单趟统一扫描
+        }
+        return YRN_ROUTE_GENERIC_DETAIL;
+    }
+
+    /**
+     * 3.62.0 健康页底部「电商固定投放 / 好物精选」视图层兜底：
+     * 锚定 TextView("管理健康功能") 所在行容器，检查紧邻后一个兄弟容器是否含
+     * HorizontalScrollView 轮播结构，命中后整体 View.GONE 并停止监听；
+     * 若已定位到「管理健康功能」且连续 3 次其紧邻兄弟均无 HorizontalScrollView，
+     * 说明数据层已成功截断，提前返回 SCAN_DONE 停扫（滑动零额外开销）。
+     */
+    private int hideHealthBannerFallback(View root, int[] anchorMisses) {
+        if (root == null || !isEnabled(FLAG_HEALTH_BANNER)) {
+            return SCAN_DONE;
+        }
+        View anchor = findTextViewContaining(root, "管理健康功能");
+        if (anchor == null) {
+            return SCAN_MISS;
+        }
+        View node = anchor;
+        ViewParent p = node.getParent();
+        int levels = 0;
+        while (p instanceof ViewGroup && levels < 6) {
+            ViewGroup parent = (ViewGroup) p;
+            int idx = parent.indexOfChild(node);
+            if (idx >= 0 && idx + 1 < parent.getChildCount()) {
+                View next = parent.getChildAt(idx + 1);
+                if (next != null && containsHorizontalScrollView(next, 0, 8)) {
+                    if (next.getVisibility() != View.GONE) {
+                        markHandled(next);
+                        next.setVisibility(View.GONE);
+                        log(Log.INFO, TAG, "health banner fallback hidden: "
+                                + next.getClass().getSimpleName() + " (h=" + next.getHeight() + ")");
+                    }
+                    return SCAN_DONE;
+                }
+            }
+            node = parent;
+            p = parent.getParent();
+            levels++;
+        }
+        anchorMisses[0]++;
+        return anchorMisses[0] >= 3 ? SCAN_DONE : SCAN_MISS;
+    }
+
+    private View findTextViewContaining(View v, String kw) {
+        if (v == null || v.getVisibility() == View.GONE) {
+            return null;
+        }
+        if (v instanceof TextView) {
+            return csContains(((TextView) v).getText(), kw) ? v : null;
         }
         if (v instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) v;
             for (int i = 0; i < vg.getChildCount(); i++) {
-                hideSleepResearchCard(vg.getChildAt(i));
+                View hit = findTextViewContaining(vg.getChildAt(i), kw);
+                if (hit != null) {
+                    return hit;
+                }
+            }
+        }
+        return null;
+    }
+
+    private boolean containsHorizontalScrollView(View v, int depth, int maxDepth) {
+        if (v == null || depth > maxDepth) {
+            return false;
+        }
+        if (v instanceof HorizontalScrollView) {
+            return true;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                if (containsHorizontalScrollView(vg.getChildAt(i), depth + 1, maxDepth)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 通用详情 RN 页单趟统一扫描（当 Bundle 参数无法提前区分体重/压力/睡眠时，单次 DFS 覆盖已启用的规则） */
+    private int scanDetailRnUnified(View root) {
+        if (root == null) {
+            return SCAN_DONE;
+        }
+        boolean weightOn = isEnabled(FLAG_WEIGHT_PLAN);
+        boolean consultOn = isEnabled(FLAG_HEALTH_CONSULT);
+        boolean sleepOn = isEnabled(FLAG_SLEEP_CARDS);
+        if (!weightOn && !consultOn && !sleepOn) {
+            return SCAN_DONE;
+        }
+        boolean[] flags = new boolean[2]; // [0]=anyHit, [1]=isStressPage
+        // 若开启压力问诊，单趟同时记录是否看到「了解压力」
+        List<View> pendingConsultTitles = consultOn ? new ArrayList<>(2) : null;
+        scanDetailDfs(root, weightOn, sleepOn, pendingConsultTitles, flags);
+        if (consultOn && flags[1] && pendingConsultTitles != null && !pendingConsultTitles.isEmpty()) {
+            for (View tv : pendingConsultTitles) {
+                if (hideWholeCardByMarker(tv, "健康问诊", STRESS_CONSULT_MARKER)) {
+                    flags[0] = true;
+                }
+            }
+        }
+        return flags[0] ? SCAN_HIT_CONTINUE : SCAN_MISS;
+    }
+
+    private void scanDetailDfs(View v, boolean weightOn, boolean sleepOn,
+                               List<View> pendingConsultTitles, boolean[] flags) {
+        if (v == null || v.getVisibility() == View.GONE) {
+            return;
+        }
+        if (v instanceof TextView) {
+            CharSequence cs = ((TextView) v).getText();
+            if (cs == null || cs.length() == 0) {
+                return;
+            }
+            if (weightOn && csContains(cs, "个性化减重方案")) {
+                if (hideWholeCardByMarker(v, "个性化减重方案", WEIGHT_PLAN_MARKER)) {
+                    flags[0] = true;
+                }
+                return;
+            }
+            if (sleepOn) {
+                if (csEquals(cs, "健康研究") || csContains(cs, "睡眠呼吸暂停研究")
+                        || csContains(cs, "睡眠健康研究")) {
+                    if (hideWholeCardByMarker(v, previewText(cs), "仅供参考")) {
+                        flags[0] = true;
+                    }
+                    return;
+                } else if (csContains(cs, "睡眠改善计划")) {
+                    if (hideWholeCardByMarker(v, previewText(cs), "改善您的睡眠")) {
+                        flags[0] = true;
+                    }
+                    return;
+                }
+            }
+            if (pendingConsultTitles != null) {
+                if (!flags[1] && csContains(cs, "了解压力")) {
+                    flags[1] = true;
+                } else if (csContains(cs, "健康问诊")) {
+                    pendingConsultTitles.add(v);
+                }
+            }
+            return;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                scanDetailDfs(vg.getChildAt(i), weightOn, sleepOn, pendingConsultTitles, flags);
             }
         }
     }
 
-    /** 扫描体重页视图树，命中「个性化减重方案」标题即整卡移除 */
-    private void hideWeightPlanCard(View v) {
-        if (v == null) {
-            return;
+    private boolean hideStressConsultRoot(View root) {
+        if (root == null || !isEnabled(FLAG_HEALTH_CONSULT)) {
+            return true;
+        }
+        if (!subtreeHasText(root, "了解压力", 0, 30)) {
+            return false;
+        }
+        return hideStressConsultCard(root);
+    }
+
+    private boolean hideStressConsultCard(View v) {
+        if (v == null || v.getVisibility() == View.GONE) {
+            return false;
         }
         if (v instanceof TextView) {
             CharSequence cs = ((TextView) v).getText();
-            String text = cs == null ? "" : cs.toString();
-            if (!text.isEmpty() && text.contains("个性化减重方案")
-                    && Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_WEIGHT_PLAN)) {
-                hideWholeCardByMarker(v, "个性化减重方案", WEIGHT_PLAN_MARKER);
+            if (cs != null && cs.length() > 0 && csContains(cs, "健康问诊")) {
+                return hideWholeCardByMarker(v, "健康问诊", STRESS_CONSULT_MARKER);
             }
-            return; // TextView 无子视图
+            return false;
+        }
+        boolean hit = false;
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                if (hideStressConsultCard(vg.getChildAt(i))) {
+                    hit = true;
+                }
+            }
+        }
+        return hit;
+    }
+
+    private boolean hideSleepResearchCard(View v) {
+        if (v == null || v.getVisibility() == View.GONE || !isEnabled(FLAG_SLEEP_CARDS)) {
+            return false;
+        }
+        if (v instanceof TextView) {
+            CharSequence cs = ((TextView) v).getText();
+            if (cs != null && cs.length() > 0) {
+                if (csEquals(cs, "健康研究") || csContains(cs, "睡眠呼吸暂停研究")
+                        || csContains(cs, "睡眠健康研究")) {
+                    return hideWholeCardByMarker(v, previewText(cs), "仅供参考");
+                } else if (csContains(cs, "睡眠改善计划")) {
+                    return hideWholeCardByMarker(v, previewText(cs), "改善您的睡眠");
+                }
+            }
+            return false;
+        }
+        boolean hit = false;
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                if (hideSleepResearchCard(vg.getChildAt(i))) {
+                    hit = true;
+                }
+            }
+        }
+        return hit;
+    }
+
+    private boolean hideWeightPlanCard(View v) {
+        if (v == null || v.getVisibility() == View.GONE || !isEnabled(FLAG_WEIGHT_PLAN)) {
+            return false;
+        }
+        if (v instanceof TextView) {
+            CharSequence cs = ((TextView) v).getText();
+            if (cs != null && cs.length() > 0 && csContains(cs, "个性化减重方案")) {
+                return hideWholeCardByMarker(v, "个性化减重方案", WEIGHT_PLAN_MARKER);
+            }
+            return false;
         }
         if (v instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) v;
             for (int i = 0; i < vg.getChildCount(); i++) {
-                hideWeightPlanCard(vg.getChildAt(i));
+                if (hideWeightPlanCard(vg.getChildAt(i))) {
+                    return true;
+                }
             }
         }
+        return false;
     }
 
     /** 减重方案卡内标记文案（与标题同卡，用于定位卡片容器） */
@@ -1189,16 +2076,15 @@ public class AdAwayModule extends XposedModule {
     private static final String STRESS_CONSULT_MARKER = "会员免费";
 
     /**
-     * 整卡移除（collapseUp 到父容器就停，因为卡内全是正常文案）：
+     * 整卡移除：
      * 1) 从标题上卷到同时包含标题与标记的最小容器 = 卡片本体；
      * 2) 外层同尺寸包裹（clickable 外壳）一并归入；
-     * 3) GONE + 链式上移填空白（reassertShiftChain，见下）。
-     * 标记未渲染/卡片无高度时退化为只藏标题行等下一轮。
+     * 3) GONE + 链式上移填空白（reassertShiftChain）。
+     * 返回 true 表示整卡已成功定位并隐藏。
      */
-    private void hideWholeCardByMarker(View titleView, String titleKw, String markerKw) {
+    private boolean hideWholeCardByMarker(View titleView, String titleKw, String markerKw) {
         try {
-            View node = titleView;
-            ViewParent p = node.getParent();
+            ViewParent p = titleView.getParent();
             int levels = 0;
             View card = null;
             while (p instanceof ViewGroup && levels < 6) {
@@ -1207,13 +2093,12 @@ public class AdAwayModule extends XposedModule {
                     card = pv;
                     break;
                 }
-                node = pv;
                 p = pv.getParent();
                 levels++;
             }
             if (card == null || card.getHeight() <= 100) {
-                hideCardContaining(titleView, titleKw);
-                return;
+                hideCardContaining(titleView, titleKw, isEnabled(FLAG_MINE_VIP), isEnabled(FLAG_MINE_DOCTOR));
+                return false;
             }
             ViewParent pp = card.getParent();
             if (pp instanceof ViewGroup && !(pp instanceof ScrollView)) {
@@ -1222,28 +2107,23 @@ public class AdAwayModule extends XposedModule {
                     card = outer;
                 }
             }
-            String key = Integer.toHexString(System.identityHashCode(card));
-            handledCards.add(key);
+            markHandled(card);
             if (card.getVisibility() != View.GONE) {
                 card.setVisibility(View.GONE);
                 log(Log.INFO, TAG, "hidden: " + titleKw + "整卡 layer="
                         + card.getClass().getSimpleName() + " (h=" + card.getHeight() + ")");
             }
             reassertShiftChain(card);
+            return true;
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "hideWholeCard error", t);
+            return false;
         }
     }
 
     /**
      * 重申上移（祖先链）：从卡片逐层上卷，ScrollView 或复用容器处停。
-     * 每层统计"其上方累计死区"：直接 GONE 兄弟高度 + 之前可见兄弟
-     * 子树内的嵌套死区（subtreeDeadHeight），每个可见孩子上移该累计值
-     * （绝对值，重复调用收敛不叠加）。
-     * 为什么要累加嵌套死区：死区常藏在深层容器里（如体重卡藏在记餐容器内，
-     * 而今日运动建议在外层容器），单层直接统计看不到它，外层兄弟一次移不够。
-     * 只走卡片祖先链：不碰别页（ViewPager 兄弟页）、不进复用容器，
-     * 只认 handledCards 里的我方隐藏，App 自藏的不动。
+     * 只认带 TAG_HANDLED 标记的我方隐藏，App 自藏的不动。
      */
     private void reassertShiftChain(View card) {
         try {
@@ -1258,8 +2138,7 @@ public class AdAwayModule extends XposedModule {
                 for (int i = 0; i < vg.getChildCount(); i++) {
                     View child = vg.getChildAt(i);
                     if (child.getVisibility() == View.GONE) {
-                        if (handledCards.contains(
-                                Integer.toHexString(System.identityHashCode(child)))) {
+                        if (isHandled(child)) {
                             running += child.getHeight();
                         }
                         continue;
@@ -1288,8 +2167,7 @@ public class AdAwayModule extends XposedModule {
             for (int i = 0; i < vg.getChildCount(); i++) {
                 View c = vg.getChildAt(i);
                 if (c.getVisibility() == View.GONE) {
-                    if (handledCards.contains(
-                            Integer.toHexString(System.identityHashCode(c)))) {
+                    if (isHandled(c)) {
                         dead += c.getHeight();
                     }
                 } else {
@@ -1309,14 +2187,13 @@ public class AdAwayModule extends XposedModule {
         return name.contains("RecyclerView") || name.contains("ViewPager");
     }
 
-    /** 子树是否含指定文案（限深） */
+    /** 子树是否含指定文案（限深 + GONE 剪枝 + 零分配匹配） */
     private boolean subtreeHasText(View v, String kw, int depth, int max) {
-        if (v == null || depth > max) {
+        if (v == null || depth > max || v.getVisibility() == View.GONE) {
             return false;
         }
         if (v instanceof TextView) {
-            CharSequence cs = ((TextView) v).getText();
-            return cs != null && cs.toString().contains(kw);
+            return csContains(((TextView) v).getText(), kw);
         }
         if (v instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) v;
@@ -1331,43 +2208,13 @@ public class AdAwayModule extends XposedModule {
 
     // ===================== 设备页红点（底部tab + 主页系统设置入口） =====================
 
-    /**
-     * 设备页红点消除（伪装方案，已验证有效）：
-     * 1) PowerManager.isIgnoringBatteryOptimizations → true：伪装「已忽略电池优化」，
-     *    同时消除底部导航「设备」tab 红点（!isIgnoringBatteryOptimizations 条件）与
-     *    主页「系统设置」入口红点（rightTextWithDot 由同一判断控制）。
-     * 2) FaceHelperImpl.getFaceEntranceRedPoint/getFaceEntranceOperationRedPoint → false：
-     *    消除表盘红点/表盘运营红点（设备tab红点的独立 OR 条件）。
-     * 开关：KEY_ENABLE_DEVICE_RED_DOT（默认开）。
-     */
-    private void hookDeviceRedDots(ClassLoader cl) throws Throwable {
-        // 表盘红点/运营红点 → false
-        tryHook("FaceHelperImpl red dots", () -> {
-            Class<?> face = Class.forName("com.xiaomi.fitness.watch.face.export.FaceHelperImpl", true, cl);
-            for (String name : new String[]{"getFaceEntranceRedPoint", "getFaceEntranceOperationRedPoint"}) {
-                final String methodName = name;
-                tryHook("FaceHelperImpl." + methodName + " (device red dot)", () -> {
-                    Method m = face.getDeclaredMethod(methodName, String.class);
-                    m.setAccessible(true);
-                    hook(m).intercept(chain -> {
-                        if (!Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_ALL)
-                                || !Prefs.isEnabled(mPrefs, Prefs.KEY_ENABLE_DEVICE_RED_DOT)) {
-                            return chain.proceed();
-                        }
-                        return false;
-                    });
-                });
-            }
-        });
-
-        // 伪装已忽略电池优化 → 设备tab红点 + 主页系统设置入口红点消失
+    private void hookPowerManagerBatteryOpt(ClassLoader cl, Map<String, Class<?>> cache) {
         tryHook("PowerManager.isIgnoringBatteryOptimizations (device red dot)", () -> {
-            Class<?> pmCls = Class.forName("android.os.PowerManager", true, cl);
+            Class<?> pmCls = loadClass(cl, cache, "android.os.PowerManager");
             Method m = pmCls.getMethod("isIgnoringBatteryOptimizations", String.class);
             m.setAccessible(true);
             hook(m).intercept(chain -> {
-                if (!Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_ALL)
-                        || !Prefs.isEnabled(mPrefs, Prefs.KEY_ENABLE_DEVICE_RED_DOT)) {
+                if (!isEnabled(FLAG_DEVICE_RED_DOT)) {
                     return chain.proceed();
                 }
                 return true;
@@ -1375,40 +2222,72 @@ public class AdAwayModule extends XposedModule {
         });
     }
 
-    // ===================== 表盘自动导出（实验） =====================
+    private void hookFaceHelperRedDots(ClassLoader cl, Map<String, Class<?>> cache) {
+        tryHook("FaceHelperImpl red dots", () -> {
+            Class<?> face = loadClass(cl, cache, "com.xiaomi.fitness.watch.face.export.FaceHelperImpl");
+            for (String name : new String[]{"getFaceEntranceRedPoint", "getFaceEntranceOperationRedPoint"}) {
+                final String methodName = name;
+                tryHook("FaceHelperImpl." + methodName + " (device red dot)", () -> {
+                    Method m = face.getDeclaredMethod(methodName, String.class);
+                    m.setAccessible(true);
+                    hook(m).intercept(chain -> {
+                        if (!isEnabled(FLAG_DEVICE_RED_DOT)) {
+                            return chain.proceed();
+                        }
+                        return false;
+                    });
+                });
+            }
+        });
+    }
+
+    // ===================== 表盘自动导出（实验，P3 后台线程 + O(N) 直接读取） =====================
 
     /** 表盘自动导出是否开启（独立开关，默认关；要求总开关同时开启） */
     private boolean faceExport() {
-        return Prefs.isEnabled(mPrefs, Prefs.KEY_ENABLE_ALL)
-                && Prefs.isEnabled(mPrefs, Prefs.KEY_ENABLE_FACE_EXPORT, false);
+        return isEnabled(FLAG_FACE_EXPORT);
     }
 
-    /** 本进程已导出的新 ID（同进程去重；同步容器，intercept 可能跑在多线程） */
-    private final Set<String> exportedFaces =
-            Collections.synchronizedSet(new HashSet<>());
+    /** 懒创建单线程 daemon ExecutorService，彻底消除主线程重型 I/O 阻塞 */
+    private volatile ExecutorService mExportExecutor;
+
+    private ExecutorService exportExecutor() {
+        ExecutorService exec = mExportExecutor;
+        if (exec == null) {
+            synchronized (this) {
+                exec = mExportExecutor;
+                if (exec == null) {
+                    exec = Executors.newSingleThreadExecutor(r -> {
+                        Thread t = new Thread(r, "AdAway-FaceExport");
+                        t.setDaemon(true);
+                        return t;
+                    });
+                    mExportExecutor = exec;
+                }
+            }
+        }
+        return exec;
+    }
+
+    /** 本进程已导出的新 ID（同进程去重；同步容器） */
+    private final Set<String> exportedFaces = Collections.synchronizedSet(new HashSet<>());
 
     /** 最近一次推送发起时间（ms），清理时 15 分钟内有推送则跳过 */
     private volatile long mLastPushMillis;
 
-    /**
-     * 表盘自动导出：hook 表盘推送入口 doInstall(path, id, ...)，推送时/开"我的"页时
-     * 扫缓存，把 resource.bin 按"12→19"规则换新 ID，原样写一份到 Download/face_<新ID>.bin（中文名_新ID.bin），
-     * 供第三方软件直接导入。只改 ID（已验证 band 接受），不动其他字节。
-     * 导出失败只记日志，绝不影响原推送流程。
-     */
     /** 自定义 ID 前缀（导出时 12→19），清理保护只保这个号段 */
     private static final String CUSTOM_FACE_PREFIX = "19";
 
-    private void hookFaceExport(ClassLoader cl) throws Throwable {
-        hookFaceCleanupProtect(cl);
+    private void hookFaceExport(ClassLoader cl, Map<String, Class<?>> cache) {
+        hookFaceCleanupProtect(cl, cache);
         String[] impls = new String[]{
                 "com.xiaomi.fitness.watch.face.install.FaceInstallBleImpl",
                 "com.xiaomi.fitness.watch.face.install.FaceInstallHuamiImpl"};
         for (String clsName : impls) {
             tryHook(clsName + ".doInstall (face export)", () -> {
-                Class<?> clazz = Class.forName(clsName, true, cl);
-                Class<?> cb = Class.forName(
-                        "com.xiaomi.fitness.watch.face.install.FaceInstallPushCallback", true, cl);
+                Class<?> clazz = loadClass(cl, cache, clsName);
+                Class<?> cb = loadClass(cl, cache,
+                        "com.xiaomi.fitness.watch.face.install.FaceInstallPushCallback");
                 Method m = resolveDoInstall(clazz, cb);
                 if (m == null) {
                     throw new NoSuchMethodException(clsName + ".doInstall");
@@ -1418,7 +2297,7 @@ public class AdAwayModule extends XposedModule {
                     try {
                         if (faceExport()) {
                             mLastPushMillis = System.currentTimeMillis();
-                            exportCachedFaces();
+                            exportExecutor().execute(this::exportCachedFaces);
                             scheduleExportScan();
                         }
                     } catch (Throwable t) {
@@ -1428,10 +2307,9 @@ public class AdAwayModule extends XposedModule {
                 });
             });
         }
-        // preInstall 兜底：部分推送链路不经过 doInstall（如版本漂移），在预安装点也试一次
         for (String clsName : impls) {
             tryHook(clsName + ".preInstall (face export)", () -> {
-                Class<?> clazz = Class.forName(clsName, true, cl);
+                Class<?> clazz = loadClass(cl, cache, clsName);
                 Method m = resolvePreInstall(clazz);
                 if (m == null) {
                     throw new NoSuchMethodException(clsName + ".preInstall");
@@ -1441,7 +2319,7 @@ public class AdAwayModule extends XposedModule {
                     try {
                         if (faceExport()) {
                             mLastPushMillis = System.currentTimeMillis();
-                            exportCachedFaces();
+                            exportExecutor().execute(this::exportCachedFaces);
                             scheduleExportScan();
                         }
                     } catch (Throwable t) {
@@ -1453,11 +2331,6 @@ public class AdAwayModule extends XposedModule {
         }
     }
 
-    /**
-     * 解析 preInstall(String, String, long, long, boolean, String, String,
-     * Integer, Function3)：前 8 精确，末参按名宽松（含 unction3 即可，
-     * kotlin-stdlib 混淆导致精确匹配不可靠，见试用转正期的真机实证）。
-     */
     private Method resolvePreInstall(Class<?> clazz) {
         Class<?>[] leading = new Class[]{String.class, String.class, long.class, long.class,
                 boolean.class, String.class, String.class, Integer.class};
@@ -1487,7 +2360,6 @@ public class AdAwayModule extends XposedModule {
         return null;
     }
 
-    /** 解析 doInstall(String, String, Integer, FaceInstallPushCallback)：精确优先，名+元数回退 */
     private Method resolveDoInstall(Class<?> clazz, Class<?> cb) {
         try {
             return clazz.getDeclaredMethod("doInstall", String.class, String.class,
@@ -1505,7 +2377,6 @@ public class AdAwayModule extends XposedModule {
         return null;
     }
 
-    /** 新 ID 规则：12 位数字 ID 前缀 12→19（等长替换，结构不断） */
     private String remapFaceId(String faceId) {
         if (faceId != null && faceId.length() == 12) {
             return CUSTOM_FACE_PREFIX + faceId.substring(2);
@@ -1513,15 +2384,10 @@ public class AdAwayModule extends XposedModule {
         return null;
     }
 
-    /**
-     * 防删除保护：App 每次同步拿服务端 unavailable 名单删本地未知 ID 的表盘
-     * （第三方软件刷入的 19 号段必中招）。把 19 号段从名单摘掉，名单空了直接跳过；
-     * 只动名单，不动删除逻辑本身。本地 DB 的 deleteOtherWatchFace 后续看情况再保。
-     */
-    private void hookFaceCleanupProtect(ClassLoader cl) throws Throwable {
+    private void hookFaceCleanupProtect(ClassLoader cl, Map<String, Class<?>> cache) {
         tryHook("cleanup protect", () -> {
-            Class<?> clazz = Class.forName(
-                    "com.xiaomi.fitness.watch.face.export.FaceHelperImpl", true, cl);
+            Class<?> clazz = loadClass(cl, cache,
+                    "com.xiaomi.fitness.watch.face.export.FaceHelperImpl");
             hookCleanupMethod(clazz, "removeUnavailableFaces",
                     new Class[]{List.class, List.class, List.class});
             hookCleanupMethod(clazz, "removeUnavailableFacesByGroup",
@@ -1529,6 +2395,7 @@ public class AdAwayModule extends XposedModule {
         });
     }
 
+    @SuppressWarnings("unchecked")
     private void hookCleanupMethod(Class<?> clazz, String name, Class<?>[] params) throws Throwable {
         Method m = clazz.getDeclaredMethod(name, params);
         m.setAccessible(true);
@@ -1555,7 +2422,6 @@ public class AdAwayModule extends XposedModule {
         log(Log.INFO, TAG, "hooked: FaceHelperImpl." + name + " (cleanup protect)");
     }
 
-    /** 摘掉 19 号段自定义 ID，返回保留名单 */
     private List<String> filterCustomFaces(List<String> ids) {
         List<String> kept = new ArrayList<>();
         if (ids == null) {
@@ -1572,17 +2438,17 @@ public class AdAwayModule extends XposedModule {
     }
 
     /**
-     * 全量扫描导出：遍历 WatchFace 缓存目录，把所有未导出的 resource.bin
-     * 换新 ID 写到 Download/。推送拦截 + 页面打开双触发，互为备份
-     * （推送链路版本漂移时，扫盘依然能兜住）。
+     * 全量扫描导出（始终在后台单线程执行）：
+     * 单次扫描复用 relPath 与 markedBefore 快照，并直接将 faceDir 传给 exportFace，
+     * 彻底消除 O(N²) 根目录递归扫描。
      */
     private void exportCachedFaces() {
         if (!faceExport()) {
             return;
         }
         try {
-            // 设置页换过位置（并选择重导）→ 先清标记，让已有表盘重新落一份到新位置
-            consumeExportResetToken();
+            final String relPath = exportPath();
+            consumeExportResetToken(relPath);
             File root = watchFaceRoot();
             if (root == null) {
                 return;
@@ -1594,7 +2460,7 @@ public class AdAwayModule extends XposedModule {
             int found = 0;
             int fresh = 0;
             int cleaned = 0;
-            Set<String> markedBefore = snapshotExportedMarks();
+            Set<String> markedBefore = snapshotExportedMarks(relPath);
             for (File did : dids) {
                 if (!did.isDirectory()) {
                     continue;
@@ -1608,7 +2474,7 @@ public class AdAwayModule extends XposedModule {
                         continue;
                     }
                     found++;
-                    if (exportFace(face.getName())) {
+                    if (exportFace(face, relPath, markedBefore)) {
                         fresh++;
                     } else if (cleanOldBin(face, markedBefore)) {
                         cleaned++;
@@ -1617,41 +2483,19 @@ public class AdAwayModule extends XposedModule {
             }
             log(Log.INFO, TAG, "export scan done: fresh=" + fresh + " found=" + found
                     + " cleaned=" + cleaned);
-            notifyExportResult(fresh, found, cleaned);
+            notifyExportResult(fresh, found, cleaned, relPath);
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "export scan error", t);
         }
     }
 
-    /** 已导出 ID 的跨进程记录（目标 App 自有 prefs；RemotePreferences 在目标进程只读） */
-    private static final String PREF_EXPORTED_IDS = "exported_face_ids"; // 老 CSV 格式，只读迁移
+    private static final String PREF_EXPORTED_IDS = "exported_face_ids";
     private static final String PREF_EXPORTED_ID_SET = "exported_face_id_set";
-    /** 去重标记对应的导出位置：位置变了，同一批标记要视为"未导出" */
     private static final String PREF_EXPORTED_LOCATION = "exported_face_location";
-    /** 已消费的"重导"信号值 */
     private static final String PREF_EXPORT_RESET_SEEN = "export_reset_seen";
-
-    /** 导出的默认位置（公共存储下的相对路径） */
     private static final String DEFAULT_EXPORT_PATH = "Download";
-
-    /**
-     * MediaStore Files 集合对第三方 App 允许的首级目录。
-     * 实机实证（Android 16，运动健康 uid 写入报错）：
-     *   Primary directory MiFitnessExport not allowed for content://media/external/file;
-     *   allowed directories are [Download, Documents]
-     * 注意 adb shell 能写任意目录是因为 shell 身份绕过了该白名单，App 侧不行，
-     * 所以这里必须按白名单校验，非法首级目录回退 Download。
-     */
     private static final String[] ALLOWED_EXPORT_ROOTS = {"Download", "Documents"};
 
-    /**
-     * 当前导出位置（相对公共存储的路径）。规则：
-     * - 默认 Download；空/非法一律回落默认
-     * - 首级目录必须在 ALLOWED_EXPORT_ROOTS 里（否则整体回退 Download）
-     * - 去掉首尾斜杠、把反斜杠归一成斜杠、剔除每级里的非法字符
-     * - 拒绝绝对路径（去掉开头的 / 后仍按相对路径处理）与 . / ..
-     * 例如 "Download/表盘导出"、"Documents/2026/表盘"。
-     */
     private String exportPath() {
         String v = mPrefs == null ? null : mPrefs.getString(Prefs.KEY_EXPORT_PATH, DEFAULT_EXPORT_PATH);
         if (v == null) {
@@ -1664,7 +2508,6 @@ public class AdAwayModule extends XposedModule {
             if (s.isEmpty() || s.equals(".") || s.equals("..")) {
                 continue;
             }
-            // 去掉路径分隔与常见非法字符，避免 MediaStore 建出怪目录
             s = s.replaceAll("[\\\\:*?\"<>|\\x00-\\x1f]", "_");
             if (s.isEmpty()) {
                 continue;
@@ -1678,7 +2521,6 @@ public class AdAwayModule extends XposedModule {
         if (out.isEmpty()) {
             return DEFAULT_EXPORT_PATH;
         }
-        // 首级目录白名单校验：不允许的一律回退默认，避免 MediaStore 抛 IllegalArgumentException
         String root = out.split("/")[0];
         boolean rootOk = false;
         for (String allowed : ALLOWED_EXPORT_ROOTS) {
@@ -1692,7 +2534,6 @@ public class AdAwayModule extends XposedModule {
                     + DEFAULT_EXPORT_PATH);
             return DEFAULT_EXPORT_PATH;
         }
-        // 限制层级，避免用户误填超长路径
         String[] parts = out.split("/");
         if (parts.length > 6) {
             StringBuilder trimmed = new StringBuilder();
@@ -1707,17 +2548,7 @@ public class AdAwayModule extends XposedModule {
         return out;
     }
 
-    /** 给人看的导出位置，与写盘用的相对路径一致 */
-    private String exportLocationLabel() {
-        return exportPath();
-    }
-
-    /**
-     * 换位置后的重导：设置页把 KEY_EXPORT_RESET_TOKEN 递增作为跨进程信号
-     * （标记存在目标 App 自己的 prefs 里，模块 App 写不到）。这里发现信号
-     * 变了就清空已导出标记，让已有表盘重新落一份到新位置。
-     */
-    private void consumeExportResetToken() {
+    private void consumeExportResetToken(String relPath) {
         try {
             SharedPreferences sp = exportPrefs();
             if (sp == null) {
@@ -1733,7 +2564,7 @@ public class AdAwayModule extends XposedModule {
             synchronized (exportedFaces) {
                 exportedFaces.clear();
             }
-            log(Log.INFO, TAG, "export marks reset for new location: " + exportLocationLabel());
+            log(Log.INFO, TAG, "export marks reset for new location: " + relPath);
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "reset export marks failed", t);
         }
@@ -1744,35 +2575,21 @@ public class AdAwayModule extends XposedModule {
         if (ctx == null) {
             return null;
         }
-        return ctx.getSharedPreferences("adaway_face_export",
-                Context.MODE_PRIVATE);
+        return ctx.getSharedPreferences("adaway_face_export", Context.MODE_PRIVATE);
     }
 
-    private boolean isExportedMarked(String newId) {
-        if (newId == null) {
-            return false;
-        }
-        try {
-            return snapshotExportedMarks().contains(newId);
-        } catch (Throwable t) {
-            log(Log.ERROR, TAG, "read exported marks failed", t);
-            return false;
-        }
-    }
-
-    private void markExported(String newId) {
+    private void markExported(String newId, String relPath) {
         try {
             SharedPreferences sp = exportPrefs();
             if (sp == null || newId == null) {
                 return;
             }
-            Set<String> set = new HashSet<>(snapshotExportedMarks());
+            Set<String> set = new HashSet<>(snapshotExportedMarks(relPath));
             if (!set.add(newId)) {
-                return; // 已标记
+                return;
             }
-            // 写新 Set 格式 + 记录当前位置（去重按位置判定），并清掉老 CSV（已并入 set，不丢失）
             sp.edit().putStringSet(PREF_EXPORTED_ID_SET, set)
-                    .putString(PREF_EXPORTED_LOCATION, exportPath())
+                    .putString(PREF_EXPORTED_LOCATION, relPath)
                     .remove(PREF_EXPORTED_IDS).apply();
             log(Log.INFO, TAG, "marked exported: " + newId);
         } catch (Throwable t) {
@@ -1780,13 +2597,7 @@ public class AdAwayModule extends XposedModule {
         }
     }
 
-    /**
-     * 本次扫描开始前的已标记集合快照（清理只认快照里的，避免误删刚导出的）。
-     * 去重按位置判定：标记里记录的位置与当前导出位置不一致（或位置变了但
-     * 标记没来得及带上位置）→ 视为"未导出过"，返回空集，让它们重新导出到新位置；
-     * 注意清理逻辑也用这个快照，所以换位置后不会立刻误删缓存。
-     */
-    private Set<String> snapshotExportedMarks() {
+    private Set<String> snapshotExportedMarks(String relPath) {
         Set<String> set = new HashSet<>();
         try {
             SharedPreferences sp = exportPrefs();
@@ -1794,16 +2605,15 @@ public class AdAwayModule extends XposedModule {
                 return set;
             }
             String markedAt = sp.getString(PREF_EXPORTED_LOCATION, null);
-            if (markedAt != null && !markedAt.equals(exportPath())) {
+            if (markedAt != null && !markedAt.equals(relPath)) {
                 log(Log.INFO, TAG, "export location changed (" + markedAt + " -> "
-                        + exportPath() + "), marks treated as empty");
+                        + relPath + "), marks treated as empty");
                 return set;
             }
             Set<String> saved = sp.getStringSet(PREF_EXPORTED_ID_SET, null);
             if (saved != null) {
                 set.addAll(saved);
             }
-            // 兼容老版本 CSV 记录
             String csv = sp.getString(PREF_EXPORTED_IDS, "");
             if (csv != null && !csv.isEmpty()) {
                 for (String s : csv.split(",")) {
@@ -1818,11 +2628,6 @@ public class AdAwayModule extends XposedModule {
         return set;
     }
 
-    /**
-     * 清旧缓存：本次扫描开始前已标记的表盘整目录删除，只留本次下载的。
-     * 快照命中 + 60 秒交接保护 + 15 分钟推送保护，三道缺一不可
-     * （防删刚下载未推送、正在推送的文件）。
-     */
     private boolean cleanOldBin(File faceDir, Set<String> markedBefore) {
         try {
             if (faceDir == null || !faceDir.isDirectory()) {
@@ -1830,14 +2635,12 @@ public class AdAwayModule extends XposedModule {
             }
             String newId = remapFaceId(faceDir.getName());
             if (newId == null || !markedBefore.contains(newId)) {
-                return false; // 本次扫描前未标记的不删（刚导出的下次才删）
+                return false;
             }
             long now = System.currentTimeMillis();
-            // 15 分钟内有过推送则整单跳过（防删正在传的文件）
             if (now - mLastPushMillis < 15L * 60 * 1000) {
                 return false;
             }
-            // 60 秒交接保护（防删刚下载、推送还没开始的文件）
             if (faceDir.lastModified() >= now - 60L * 1000) {
                 return false;
             }
@@ -1869,16 +2672,14 @@ public class AdAwayModule extends XposedModule {
         }
     }
 
-    /** 扫盘结果通知：告诉用户新增几张、清了几个、去哪找、下一步干嘛 */
-    private void notifyExportResult(int fresh, int found, int cleaned) {
+    private void notifyExportResult(int fresh, int found, int cleaned, String relPath) {
         try {
             String title;
             String text;
             String tail = cleaned > 0 ? "；顺手清了 " + cleaned + " 个旧缓存" : "";
             if (fresh > 0) {
                 title = "表盘导出成功";
-                text = "新增 " + fresh + " 张 → " + exportLocationLabel()
-                        + "/，去第三方软件导入开刷" + tail;
+                text = "新增 " + fresh + " 张 → " + relPath + "/，去第三方软件导入开刷" + tail;
             } else {
                 title = "表盘导出";
                 text = "无新增（缓存 " + found + " 张均已导出），试用新表盘后再来" + tail;
@@ -1890,22 +2691,18 @@ public class AdAwayModule extends XposedModule {
         }
     }
 
-    /** Toast 兜底：通知栏权限被关时也能看到（小米运动健康的通知权限当前是关的） */
+    /** Toast 切回共享 MAIN_HANDLER */
     private void toastResult(final String text) {
         try {
-            new Handler(Looper.getMainLooper()).post(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        Context ctx = targetContext();
-                        if (ctx == null) {
-                            return;
-                        }
-                        Toast.makeText(ctx,
-                                text, Toast.LENGTH_LONG).show();
-                    } catch (Throwable t) {
-                        log(Log.ERROR, TAG, "toast failed", t);
+            MAIN_HANDLER.post(() -> {
+                try {
+                    Context ctx = targetContext();
+                    if (ctx == null) {
+                        return;
                     }
+                    Toast.makeText(ctx, text, Toast.LENGTH_LONG).show();
+                } catch (Throwable t) {
+                    log(Log.ERROR, TAG, "toast failed", t);
                 }
             });
         } catch (Throwable t) {
@@ -1919,20 +2716,19 @@ public class AdAwayModule extends XposedModule {
             if (ctx == null) {
                 return;
             }
-            Object nmObj = ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-            NotificationManager nm = (NotificationManager) nmObj;
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) {
+                return;
+            }
             String ch = "face_export";
             if (Build.VERSION.SDK_INT >= 26) {
                 NotificationChannel c = new NotificationChannel(
                         ch, "表盘导出", NotificationManager.IMPORTANCE_DEFAULT);
                 nm.createNotificationChannel(c);
             }
-            Notification.Builder b;
-            if (Build.VERSION.SDK_INT >= 26) {
-                b = new Notification.Builder(ctx, ch);
-            } else {
-                b = new Notification.Builder(ctx);
-            }
+            Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                    ? new Notification.Builder(ctx, ch)
+                    : new Notification.Builder(ctx);
             b.setContentTitle(title).setContentText(text)
                     .setSmallIcon(android.R.drawable.stat_sys_download_done)
                     .setAutoCancel(true);
@@ -1942,62 +2738,51 @@ public class AdAwayModule extends XposedModule {
         }
     }
 
-    /** 延迟 5 秒再扫一次（等下载/解包落盘） */
+    /** 延迟 5 秒后在后台单线程执行扫盘 */
     private void scheduleExportScan() {
         if (!faceExport()) {
             return;
         }
         try {
-            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        exportCachedFaces();
-                    } catch (Throwable t) {
-                        log(Log.ERROR, TAG, "export scan error", t);
-                    }
+            MAIN_HANDLER.postDelayed(() -> {
+                if (faceExport()) {
+                    exportExecutor().execute(this::exportCachedFaces);
                 }
-            }, 5000);
+            }, 5000L);
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "export schedule error", t);
         }
     }
 
     /**
-     * 导出流程：按 faceId 在 WatchFace 缓存目录找 resource.bin → 内存换 ID
-     * → 写 Download/face_<新ID>.bin。
+     * 导出单张表盘：直接在已知 faceDir 内定位 resource.bin（O(1)/浅层），
+     * 消除原先从 watchFaceRoot() 开始的 O(N²) 重复全树递归。
      */
-    private boolean exportFace(String faceId) {
+    private boolean exportFace(File faceDir, String relPath, Set<String> markedBefore) {
+        String faceId = faceDir.getName();
         String newId = remapFaceId(faceId);
         if (newId == null) {
-            return false; // 非 12 位 ID 直接跳过（不记 error，避免扫盘刷屏）
+            return false;
         }
         synchronized (exportedFaces) {
             if (exportedFaces.contains(newId)) {
-                markExported(newId);
-                return false; // 同一张盘只导一次
+                markExported(newId, relPath);
+                return false;
             }
             exportedFaces.add(newId);
         }
-        if (isExportedMarked(newId)) {
-            return false; // 跨进程去重（MediaStore 查询不可靠，改走 prefs 记录）
+        if (markedBefore.contains(newId)) {
+            return false;
         }
-        File src = findFaceBin(faceId);
+        File src = findFaceBinInDir(faceDir, 0);
         if (src == null) {
             log(Log.ERROR, TAG, "face export skip: bin not found id=" + faceId);
             return false;
         }
         try {
             byte[] data = readAll(src);
-            byte[] oldB;
-            byte[] newB;
-            try {
-                oldB = faceId.getBytes("ASCII");
-                newB = newId.getBytes("ASCII");
-            } catch (Throwable t) {
-                oldB = faceId.getBytes();
-                newB = newId.getBytes();
-            }
+            byte[] oldB = faceId.getBytes(StandardCharsets.US_ASCII);
+            byte[] newB = newId.getBytes(StandardCharsets.US_ASCII);
             int replaced = replaceAll(data, oldB, newB);
             if (replaced == 0) {
                 log(Log.ERROR, TAG, "face export skip: id not in bin");
@@ -2005,12 +2790,12 @@ public class AdAwayModule extends XposedModule {
             }
             String faceName = readFaceName(src);
             String fileName = (faceName != null ? faceName + "_" + newId : "face_" + newId) + ".bin";
-            Object uri = writeToDownload(fileName, data);
+            Object uri = writeToDownload(fileName, data, relPath);
             if (uri == null) {
-                markExported(newId);
-                return false; // 已存在（跨进程去重）
+                markExported(newId, relPath);
+                return false;
             }
-            markExported(newId);
+            markExported(newId, relPath);
             log(Log.INFO, TAG, "face exported: " + faceId + " -> " + newId
                     + " (" + replaced + "x, " + data.length + "B) -> " + uri);
             return true;
@@ -2020,7 +2805,30 @@ public class AdAwayModule extends XposedModule {
         }
     }
 
-    /** 从同目录 description.xml 读表盘中文名（供导出文件名用，失败返回 null） */
+    /** 仅在单个表盘目录 faceDir 内部查找 resource.bin（直达优先，最多向下 2 层） */
+    private File findFaceBinInDir(File dir, int depth) {
+        if (dir == null || depth > 2 || !dir.isDirectory()) {
+            return null;
+        }
+        File direct = new File(dir, "resource.bin");
+        if (direct.isFile()) {
+            return direct;
+        }
+        File[] kids = dir.listFiles();
+        if (kids == null) {
+            return null;
+        }
+        for (File k : kids) {
+            if (k.isDirectory()) {
+                File hit = findFaceBinInDir(k, depth + 1);
+                if (hit != null) {
+                    return hit;
+                }
+            }
+        }
+        return null;
+    }
+
     private String readFaceName(File bin) {
         try {
             File parent = bin.getParentFile();
@@ -2032,7 +2840,7 @@ public class AdAwayModule extends XposedModule {
                 return null;
             }
             byte[] buf = readAll(xml);
-            String s = new String(buf, "UTF-8");
+            String s = new String(buf, StandardCharsets.UTF_8);
             int a = s.indexOf("<name>");
             if (a < 0) {
                 return null;
@@ -2045,7 +2853,7 @@ public class AdAwayModule extends XposedModule {
             if (name.isEmpty()) {
                 return null;
             }
-            StringBuilder sb = new StringBuilder();
+            StringBuilder sb = new StringBuilder(name.length());
             for (int i = 0; i < name.length(); i++) {
                 char ch = name.charAt(i);
                 if (ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?'
@@ -2060,39 +2868,6 @@ public class AdAwayModule extends XposedModule {
         } catch (Throwable t) {
             return null;
         }
-    }
-
-    /** 按 faceId 在 WatchFace 缓存目录搜 resource.bin */
-    private File findFaceBin(String faceId) {
-        try {
-            return searchBin(watchFaceRoot(), faceId, 0);
-        } catch (Throwable t) {
-            log(Log.ERROR, TAG, "face bin search error", t);
-            return null;
-        }
-    }
-
-    private File searchBin(File dir, String faceId, int depth) {
-        if (dir == null || depth > 4 || !dir.isDirectory()) {
-            return null;
-        }
-        File[] kids = dir.listFiles();
-        if (kids == null) {
-            return null;
-        }
-        for (File k : kids) {
-            if (k.isFile() && "resource.bin".equals(k.getName())
-                    && k.getAbsolutePath().contains(faceId)) {
-                return k;
-            }
-        }
-        for (File k : kids) {
-            File hit = searchBin(k, faceId, depth + 1);
-            if (hit != null) {
-                return hit;
-            }
-        }
-        return null;
     }
 
     private byte[] readAll(File f) throws Throwable {
@@ -2140,27 +2915,15 @@ public class AdAwayModule extends XposedModule {
         return count;
     }
 
-    /**
-     * 写入用的 MediaStore 集合：统一走 Files 集合（content://media/external/file）。
-     * 实测（Android 16）它能配合 relative_path 建出任意层级目录（含中文），
-     * 而 Downloads 集合只认 Download 前缀、Images 集合拒绝非图片 MIME，
-     * 所以位置一旦可自由配置，就只有 Files 集合通吃。
-     */
     private Uri collectionFor(String relPath) {
         return MediaStore.Files.getContentUri("external");
     }
 
-    /**
-     * 写导出目录：API29+ 走 MediaStore Files 集合（免权限写公共存储），
-     * 低版本回退直接写公共目录；同名已存在则跳过（跨进程去重）。
-     * 位置由设置项 exportPath 决定，支持多级与中文。
-     */
-    private Object writeToDownload(String fileName, byte[] data) throws Throwable {
+    private Object writeToDownload(String fileName, byte[] data, String relPath) throws Throwable {
         Context ctx = targetContext();
         if (ctx == null) {
             throw new RuntimeException("target context null");
         }
-        final String relPath = exportPath();
         if (Build.VERSION.SDK_INT >= 29) {
             ContentResolver cr = ctx.getContentResolver();
             Uri coll = collectionFor(relPath);
@@ -2233,17 +2996,17 @@ public class AdAwayModule extends XposedModule {
 
     // ===================== 反 hook 检测 =====================
 
-    private void hookSensorHelper(ClassLoader cl) throws Throwable {
+    private void hookSensorHelper(ClassLoader cl, Map<String, Class<?>> cache) {
         String clsName = "com.xiaomi.verificationsdk.internal.SensorHelper";
         tryHook(clsName + ".A/.D", () -> {
-            Class<?> clazz = Class.forName(clsName, true, cl);
+            Class<?> clazz = loadClass(cl, cache, clsName);
             for (String name : new String[]{"A", "D"}) {
                 final String methodName = name;
                 tryHook(clsName + "." + methodName, () -> {
                     Method m = clazz.getDeclaredMethod(methodName);
                     m.setAccessible(true);
                     hook(m).intercept(chain -> {
-                        if (!Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_ANTI_DETECT)) {
+                        if (!isEnabled(FLAG_ANTI_DETECT)) {
                             return chain.proceed();
                         }
                         return 0;
@@ -2255,23 +3018,15 @@ public class AdAwayModule extends XposedModule {
 
     // ===================== 应用更新弹窗 =====================
 
-    /**
-     * 去除「发现 App 新版本」更新弹窗：
-     * AppUpgradeUtil.doCheckAppUpgrade 查到新版后走 showUpdateDialogIfNeed()
-     * 弹出 CommonDialog（tag=guide_upgrade，暂不/下载并更新）。
-     * 在此直接跳过（后台检查照常跑，hasNewVersion 照常置位；“我的”页手动
-     * 检查更新走 goToAppUpgradeActivity，不经此弹窗，不受影响）。
-     * 签名全是非混淆类，可精确匹配。
-     */
-    private void hookAppUpdateDialog(ClassLoader cl) throws Throwable {
+    private void hookAppUpdateDialog(ClassLoader cl, Map<String, Class<?>> cache) {
         tryHook("AppUpgradeUtil.showUpdateDialogIfNeed (app update dialog)", () -> {
-            Class<?> clazz = Class.forName("com.mi.health.appupgrade.AppUpgradeUtil", true, cl);
-            Class<?> fm = Class.forName("androidx.fragment.app.FragmentManager", true, cl);
-            Class<?> result = Class.forName("com.mi.health.appupgrade.model.AppUpgradeResult", true, cl);
+            Class<?> clazz = loadClass(cl, cache, "com.mi.health.appupgrade.AppUpgradeUtil");
+            Class<?> fm = loadClass(cl, cache, "androidx.fragment.app.FragmentManager");
+            Class<?> result = loadClass(cl, cache, "com.mi.health.appupgrade.model.AppUpgradeResult");
             Method m = clazz.getDeclaredMethod("showUpdateDialogIfNeed", fm, result, boolean.class);
             m.setAccessible(true);
             hook(m).intercept(chain -> {
-                if (!Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_APP_UPDATE)) {
+                if (!isEnabled(FLAG_APP_UPDATE)) {
                     return chain.proceed();
                 }
                 if (debugLog()) {
@@ -2284,30 +3039,25 @@ public class AdAwayModule extends XposedModule {
 
     // ===================== 会员推广弹窗 =====================
 
-    /**
-     * 去除会员营销弹窗（「会员限时低价福利 / 腕上时尚 / 抢先购买」全屏弹窗）。
-     * 链路（issue #8 实机截图核对）：
-     *   MainActivity.dealWithMedal() → MembershipHelper.showVipExpiredFaceDialog()
-     *   → MembershipDialogManager.requestMembershipExpiredFaceDialog()
-     *   → showMembershipExpiredFaceDialog() → MembershipExpiredFaceDialog.show()
-     * 在 show 处跳过即弹窗不出现。
-     * 关键：必须回调第 3 参 dismissAction——dealWithMedal 传进来的回调负责
-     * 继续拉生日勋章，不回调会误伤勋章流程（弹窗没了但功能也断了）。
-     * 只拦这条自动弹的营销链路；用户主动点「开通会员」的购买弹窗
-     * （showMembershipDialog）不拦。
-     */
-    private void hookVipPopup(ClassLoader cl) throws Throwable {
+    private void hookVipPopup(ClassLoader cl, Map<String, Class<?>> cache) {
         tryHook("MembershipDialogManager.showMembershipExpiredFaceDialog (vip popup)", () -> {
-            Class<?> clazz = Class.forName(
-                    "com.xiaomi.fitness.membership.dialog.MembershipDialogManager", true, cl);
-            Class<?> fa = Class.forName("androidx.fragment.app.FragmentActivity", true, cl);
-            Class<?> data = Class.forName(
-                    "com.xiaomi.fitness.membership.export.data.VipExpiredFaceData", true, cl);
-            Class<?> fn0 = Class.forName("kotlin.jvm.functions.Function0", true, cl);
+            Class<?> clazz = loadClass(cl, cache,
+                    "com.xiaomi.fitness.membership.dialog.MembershipDialogManager");
+            Class<?> fa = loadClass(cl, cache, "androidx.fragment.app.FragmentActivity");
+            Class<?> data = loadClass(cl, cache,
+                    "com.xiaomi.fitness.membership.export.data.VipExpiredFaceData");
+            Class<?> fn0 = loadClass(cl, cache, "kotlin.jvm.functions.Function0");
+            try {
+                Method inv = fn0.getMethod("invoke");
+                inv.setAccessible(true);
+                mFunction0Invoke = inv;
+            } catch (Throwable t) {
+                log(Log.WARN, TAG, "cache Function0.invoke deferred: " + t.getMessage());
+            }
             Method m = clazz.getDeclaredMethod("showMembershipExpiredFaceDialog", fa, data, fn0);
             m.setAccessible(true);
             hook(m).intercept(chain -> {
-                if (!Prefs.enabled(mPrefs, Prefs.KEY_ENABLE_VIP_POPUP)) {
+                if (!isEnabled(FLAG_VIP_POPUP)) {
                     return chain.proceed();
                 }
                 invokeDismissCallback(chain.getArg(2), fn0);
@@ -2319,23 +3069,36 @@ public class AdAwayModule extends XposedModule {
         });
     }
 
-    /**
-     * 反射调用 kotlin Function0（零参方法）。弹窗的 dismissAction 靠它继续
-     * 后续流程，漏调会断链；调用失败只记日志，绝不抛出去影响拦截。
-     */
+    /** 反射调用缓存的 Function0.invoke()，继续后续勋章流程 */
     private void invokeDismissCallback(Object fn, Class<?> fn0) {
-        if (fn == null || fn0 == null) {
+        if (fn == null) {
             return;
         }
         try {
-            for (Method cand : fn0.getMethods()) {
-                if (cand.getParameterTypes().length == 0) {
-                    cand.setAccessible(true);
-                    cand.invoke(fn);
-                    return;
+            Method inv = mFunction0Invoke;
+            if (inv == null || !inv.getDeclaringClass().isInstance(fn)) {
+                Class<?> targetCls = fn0 != null ? fn0 : fn.getClass();
+                try {
+                    inv = targetCls.getMethod("invoke");
+                } catch (NoSuchMethodException e) {
+                    for (Method cand : targetCls.getMethods()) {
+                        if (cand.getParameterTypes().length == 0) {
+                            inv = cand;
+                            break;
+                        }
+                    }
+                }
+                if (inv != null) {
+                    inv.setAccessible(true);
+                    mFunction0Invoke = inv;
                 }
             }
-            log(Log.ERROR, TAG, "dismiss callback: no zero-arg method on " + fn0.getName());
+            if (inv != null) {
+                inv.invoke(fn);
+                return;
+            }
+            log(Log.ERROR, TAG, "dismiss callback: no zero-arg method on "
+                    + (fn0 != null ? fn0.getName() : fn.getClass().getName()));
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "dismiss callback failed", t);
         }
@@ -2345,52 +3108,19 @@ public class AdAwayModule extends XposedModule {
 
     /** 勿扰同步是否开启（独立开关，默认关；按约定不受总开关约束） */
     private boolean dndSync() {
-        return Prefs.isEnabled(mPrefs, Prefs.KEY_ENABLE_DND_SYNC, false);
+        return isFlagOn(FLAG_DND_SYNC);
     }
 
-    /**
-     * 恢复并保持官方「手环 ↔ 手机勿扰同步」。
-     *
-     * 为什么这个功能会"消失"（3.59.x 源码实锤）：
-     *   ZenUtils.isSupportZenMode() 开头就是 `boolean z = Build.VERSION.SDK_INT >= 35;
-     *   if (!z) { ...查设备 QUIET_MODE 能力... } return false;`
-     *   —— Android 15+ 直接返回 false。而 registerZenListener / unRegisterZenListener /
-     *   postSetZenMode 全都以它为门控 → 于是 Android 15/16 上手环勿扰与手机勿扰
-     *   彻底不同步（设备页的勿扰入口也一起失效）。
-     *
-     * 官方链路：设备页「勿扰模式」开关 → 需要运动健康持有「勿扰访问权限」
-     *   → ZenUtils.setZenModeSyncWithPhone(true) → ZenModeSyncHelper.setZenRule /
-     *   getDeviceZenRules 建立同步；之后靠 ContentObserver
-     *   （Settings.Global "zen_mode"）双向实时同步。
-     *
-     * 本模块做三件事（前两件对应"恢复"，第三件对应"保持"）：
-     *   1) isSupportZenMode → true：解除 Android 15+ 的硬开关，链路重新生效；
-     *   2) FitnessApp.onCreate 后延时重新挂上观察者：App 启动时虽会调
-     *      registerZenListener，但在我们放行之前它被 isSupportZenMode 挡掉了，
-     *      重新 register 一次保证 zen_mode 观察者真的在跑（先 unRegister 再
-     *      register，避免重复注册）；
-     *   3) isZenModeOpen 读写双管：读恒 true 让同步闸门打开，写路径吞掉 false
-     *      防止 App 因缺权限或设备事件把它回写为关。
-     *
-     * 前提：运动健康需在系统设置获得「勿扰访问权限」（system_server 校验，
-     * 模块绕不过；未授权时手环侧仍跟随手机勿扰，手机侧不会被子环控制）。
-     *
-     * 说明：另一处常见做法是转发 mainSystemHandler 的 id=42 数据包，但 3.59.x 的
-     * DeviceSettingsComponent.handlePacket 自己就会处理 id=42 并调用
-     * handleDeviceSettingDnd，故不再重复转发。
-     */
-    private void hookDndSync(ClassLoader cl) throws Throwable {
+    private void hookDndSync(ClassLoader cl, Map<String, Class<?>> cache) {
         String prefCls = "com.xiaomi.fitness.devicesettings.utils.DeviceSettingsPreference";
         String zenCls = "com.xiaomi.fitness.devicesettings.utils.ZenUtils";
 
-        // 注意：这条链路的类（DeviceSettingsPreference / ZenUtils / FitnessApp）静态初始化
-        // 依赖 Application 上下文，onPackageReady 阶段还没有 —— 必须 initialize=false，
-        // 强制 <clinit> 会抛异常导致 hook 装不上，交给 App 自己在其生命周期里初始化。
-        // 1) 解除 Android 15+ 的硬开关：让 App 认为设备支持勿扰同步
+        // 1) 解除 Android 15+ 的硬开关
         tryHook(zenCls + ".isSupportZenMode (dnd support on)", () -> {
-            Class<?> clazz = Class.forName(zenCls, false, cl);
-            Class<?> deviceModel = Class.forName(
-                    "com.xiaomi.fitness.device.manager.export.WearableDeviceModel", false, cl);
+            Class<?> clazz = loadClass(cl, cache, zenCls);
+            mZenUtilsClass = clazz;
+            Class<?> deviceModel = loadClass(cl, cache,
+                    "com.xiaomi.fitness.device.manager.export.WearableDeviceModel");
             Method m = clazz.getDeclaredMethod("isSupportZenMode", deviceModel);
             m.setAccessible(true);
             hook(m).intercept(chain -> {
@@ -2403,7 +3133,7 @@ public class AdAwayModule extends XposedModule {
 
         // 2) 读路径：让 App 认为「勿扰同步」已开启
         tryHook(prefCls + ".isZenModeOpen (dnd sync on)", () -> {
-            Class<?> clazz = Class.forName(prefCls, false, cl);
+            Class<?> clazz = loadClass(cl, cache, prefCls);
             Method m = clazz.getDeclaredMethod("isZenModeOpen", String.class);
             m.setAccessible(true);
             hook(m).intercept(chain -> {
@@ -2416,7 +3146,7 @@ public class AdAwayModule extends XposedModule {
 
         // 3) 写路径：吞掉「关闭」写入，避免被回写成关
         tryHook(prefCls + ".isZenModeOpen(did,false) (dnd sync keep-on)", () -> {
-            Class<?> clazz = Class.forName(prefCls, false, cl);
+            Class<?> clazz = loadClass(cl, cache, prefCls);
             Method m = clazz.getDeclaredMethod("isZenModeOpen", String.class, boolean.class);
             m.setAccessible(true);
             hook(m).intercept(chain -> {
@@ -2430,72 +3160,54 @@ public class AdAwayModule extends XposedModule {
             });
         });
 
-        // 4) App 启动后补挂 zen_mode 观察者（放行 isSupportZenMode 之后它才注册得上），
-        //    并主动拉一次手环侧规则，补齐「手环改勿扰 → 手机跟随」这个方向
-        tryHook("FitnessApp.onCreate (dnd observer re-register)", () -> {
-            Class<?> app = Class.forName("com.xiaomi.fitness.FitnessApp", false, cl);
-            Method onCreate = app.getDeclaredMethod("onCreate");
-            onCreate.setAccessible(true);
-            final Class<?> zenUtils = Class.forName(zenCls, false, cl);
-            final Class<?> syncHelper = Class.forName(
-                    "com.xiaomi.fitness.devicesettings.common.zenmode.ZenModeSyncHelper", false, cl);
-            hook(onCreate).intercept(chain -> {
-                Object result = chain.proceed();
-                if (dndSync()) {
-                    scheduleDndObserverReregister(zenUtils, syncHelper);
-                }
-                return result;
-            });
-        });
-
-        logDndPermission();
+        // 4) 预加载 ZenModeSyncHelper（initialize=false），实际观察者补挂与权限日志在 FitnessApp.onCreate 后执行
+        try {
+            if (mZenUtilsClass == null) {
+                mZenUtilsClass = loadClass(cl, cache, zenCls);
+            }
+            mZenSyncHelperClass = loadClass(cl, cache,
+                    "com.xiaomi.fitness.devicesettings.common.zenmode.ZenModeSyncHelper");
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "dnd helper class preload failed: " + t.getMessage());
+        }
     }
 
-    /**
-     * 延时 10 秒补挂勿扰观察者：等设备信息就绪，先 unRegister 再 register 防重复；
-     * 随后主动拉一次手环侧勿扰规则（getDeviceZenRules），把「手环改勿扰」这个方向
-     * 也接上——App 官方只在进「设备设置」页时才拉，不拉就永远不会主动问手环。
-     */
     private void scheduleDndObserverReregister(final Class<?> zenUtils, final Class<?> syncHelper) {
         try {
-            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    if (!dndSync()) {
+            MAIN_HANDLER.postDelayed(() -> {
+                if (!dndSync()) {
+                    return;
+                }
+                try {
+                    Object instance = zenUtils.getField("INSTANCE").get(null);
+                    if (instance == null) {
                         return;
                     }
                     try {
-                        Object instance = zenUtils.getField("INSTANCE").get(null);
-                        if (instance == null) {
-                            return;
-                        }
-                        try {
-                            Method un = zenUtils.getDeclaredMethod("unRegisterZenListener");
-                            un.setAccessible(true);
-                            un.invoke(instance);
-                        } catch (Throwable t) {
-                            if (debugLog()) {
-                                log(Log.INFO, TAG, "dnd unregister skipped: " + t.getMessage());
-                            }
-                        }
-                        Method reg = zenUtils.getDeclaredMethod("registerZenListener");
-                        reg.setAccessible(true);
-                        reg.invoke(instance);
-                        log(Log.INFO, TAG, "dnd sync: zen listener re-registered");
+                        Method un = zenUtils.getDeclaredMethod("unRegisterZenListener");
+                        un.setAccessible(true);
+                        un.invoke(instance);
                     } catch (Throwable t) {
-                        log(Log.ERROR, TAG, "dnd listener re-register failed", t);
+                        if (debugLog()) {
+                            log(Log.INFO, TAG, "dnd unregister skipped: " + t.getMessage());
+                        }
                     }
-                    // 反向补拉：把手机侧规则按手环现状对齐（非 suspend，可安全直接调）
-                    try {
-                        Context ctx = targetContext();
-                        Object helper = syncHelper.getField("INSTANCE").get(null);
-                        Method pull = syncHelper.getDeclaredMethod("getDeviceZenRules", Context.class);
-                        pull.setAccessible(true);
-                        pull.invoke(helper, ctx);
-                        log(Log.INFO, TAG, "dnd sync: pulled device zen rules");
-                    } catch (Throwable t) {
-                        log(Log.ERROR, TAG, "dnd pull device rules failed", t);
-                    }
+                    Method reg = zenUtils.getDeclaredMethod("registerZenListener");
+                    reg.setAccessible(true);
+                    reg.invoke(instance);
+                    log(Log.INFO, TAG, "dnd sync: zen listener re-registered");
+                } catch (Throwable t) {
+                    log(Log.ERROR, TAG, "dnd listener re-register failed", t);
+                }
+                try {
+                    Context ctx = targetContext();
+                    Object helper = syncHelper.getField("INSTANCE").get(null);
+                    Method pull = syncHelper.getDeclaredMethod("getDeviceZenRules", Context.class);
+                    pull.setAccessible(true);
+                    pull.invoke(helper, ctx);
+                    log(Log.INFO, TAG, "dnd sync: pulled device zen rules");
+                } catch (Throwable t) {
+                    log(Log.ERROR, TAG, "dnd pull device rules failed", t);
                 }
             }, 10000L);
         } catch (Throwable t) {
@@ -2503,7 +3215,7 @@ public class AdAwayModule extends XposedModule {
         }
     }
 
-    /** 勿扰访问权限由系统校验，模块只能提示不能代办 */
+    /** 勿扰访问权限由系统校验，模块只能提示不能代办（在 FitnessApp.onCreate 后调用） */
     private void logDndPermission() {
         try {
             Context ctx = targetContext();
