@@ -1,23 +1,46 @@
 package io.github.hao1196561270.mifitnessadaway;
 
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ComponentName;
+import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.content.res.Configuration;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Insets;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.CompoundButton;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.animation.DecelerateInterpolator;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -25,23 +48,18 @@ import io.github.libxposed.service.XposedService;
 import io.github.libxposed.service.XposedServiceHelper;
 
 /**
- * 设置界面：分组卡片式的去广告开关列表。
- * 通过 XposedService 获取 RemotePreferences，写入后框架自动同步到
- * com.mi.health/com.xiaomi.wearable 进程，hook 侧动态读取——改完即生效（无需重启）。
- *
- * v1.0：状态栏高度 padding（edge-to-edge 适配）。
- * v1.1：颜色跟随系统深浅色模式。
- * v1.2：分组卡片 + 顶部启用摘要 + 分组折叠（记忆）+ 总开关联动置灰。
- *
- * 设计约定（与维护者敲定）：
- * - 顶部一张卡＝启用摘要 + 总开关（总开关单独成栏，不混进分类组）
- * - 其余按界面分类：开屏与弹窗 / 我的页 / 运动页 / 设备页 / 健康详情页 / 表盘 / 其他
- * - 摘要只统计「去广告类」子开关；总开关关闭时显示已停用
- * - 折叠状态存本模块自己的 SharedPreferences（不碰 RemotePreferences）
- * - 置灰范围＝受总开关影响的开关（去广告类 + 表盘导出）；
- *   「调试日志」「隐藏桌面图标」不受总开关影响，保持可点
+ * 模块设置页：纯 Android Framework（API 26–37，零外部依赖）实现的现代 Material You 3 /
+ * HyperOS 风格分组卡片界面。通过 libxposed RemotePreferences 与目标进程实时同步配置。
  */
 public class SettingsActivity extends Activity implements XposedServiceHelper.OnServiceListener {
+
+    private static final String UI_PREFS = "adaway_ui";
+    private static final String DEFAULT_EXPORT_PATH = "Download";
+    private static final long BIND_TIMEOUT_MS = 1200L;
+
+    private static final int BIND_CONNECTING = 0;
+    private static final int BIND_ACTIVE = 1;
+    private static final int BIND_INACTIVE = 2;
 
     /** 摘要统计口径：去广告类子开关（不含总开关与工具类开关） */
     private static final String[] AD_KEYS = {
@@ -59,170 +77,89 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
             Prefs.KEY_ENABLE_VIP_POPUP,
     };
 
-    /** 置灰范围：去广告类 + 表盘导出（其代码要求总开关同时开启） */
+    /** 置灰范围：受总开关影响的开关（去广告类 + 表盘导出） */
     private static final Set<String> DIMMED_KEYS = new LinkedHashSet<>();
 
     static {
-        for (String k : AD_KEYS) {
-            DIMMED_KEYS.add(k);
-        }
+        DIMMED_KEYS.addAll(Arrays.asList(AD_KEYS));
         DIMMED_KEYS.add(Prefs.KEY_ENABLE_FACE_EXPORT);
     }
 
-    /** 折叠状态存储（模块自身 prefs，独立于 RemotePreferences） */
-    private static final String UI_PREFS = "adaway_ui";
+    private final Handler mMainHandler = new Handler(Looper.getMainLooper());
+    private final Map<String, PillSwitch> mSwitches = new LinkedHashMap<>();
+    private final Map<String, View> mRows = new LinkedHashMap<>();
+    private final List<GroupCounter> mGroupCounters = new ArrayList<>();
 
     private volatile XposedService mService;
     private volatile SharedPreferences mRemotePrefs;
-    private final Map<String, Switch> switches = new LinkedHashMap<>();
-    private final Map<String, View> rows = new LinkedHashMap<>();
-    /** 初始化回填开关状态时为 true：此时 setChecked 触发的 listener 不弹说明框、不写回 */
+
+    private Palette mPalette;
     private boolean mBindingDefaults;
-    /** 是否已连上框架读到设置（未连上前摘要显示"读取中"） */
-    private boolean mBound;
-    private TextView mSummary;
+    private int mBindState = BIND_CONNECTING;
+    private int mLastHeroBgColor;
 
-    // ===================== 配色 =====================
+    private View mStatusDot;
+    private TextView mStatusLabel;
+    private LinearLayout mHeroCard;
+    private TextView mHeroTitle;
+    private TextView mHeroCount;
+    private TextView mHeroHint;
+    private TextView mExportPathView;
 
-    private boolean isDarkMode() {
-        int uiMode = getResources().getConfiguration().uiMode
-                & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
-        return uiMode == android.content.res.Configuration.UI_MODE_NIGHT_YES;
-    }
+    private final Runnable mBindTimeoutTask = () -> {
+        if (mBindState == BIND_CONNECTING) {
+            mBindState = BIND_INACTIVE;
+            updateSummary();
+        }
+    };
 
-    /** 页面背景 */
-    private int backgroundColor() {
-        return isDarkMode() ? 0xFF121212 : 0xFFF2F3F5;
-    }
-
-    /** 卡片底色：浅色=白，深色=#1E1E1E */
-    private int cardColor() {
-        return isDarkMode() ? 0xFF1E1E1E : Color.WHITE;
-    }
-
-    /** 主文字色 */
-    private int textColor() {
-        return isDarkMode() ? Color.WHITE : Color.BLACK;
-    }
-
-    /** 次要文字色（版本号、摘要说明、分组箭头） */
-    private int subTextColor() {
-        return isDarkMode() ? 0xFF9E9E9E : 0xFF757575;
-    }
-
-    /** 分隔线色 */
-    private int dividerColor() {
-        return isDarkMode() ? 0xFF2E2E2E : 0xFFEEEEEE;
-    }
-
-    private int dp(float v) {
-        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
-    }
-
-    /** 圆角卡片背景 */
-    private GradientDrawable roundedCard() {
-        GradientDrawable d = new GradientDrawable();
-        d.setShape(GradientDrawable.RECTANGLE);
-        d.setCornerRadius(dp(16));
-        d.setColor(cardColor());
-        return d;
-    }
-
-    // ===================== 构建界面 =====================
+    // ===================== 生命周期 =====================
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-
-        // Android 15+ edge-to-edge：内容会绘制到状态栏后面，需把状态栏高度计入顶部 padding
-        int statusBarHeight = 0;
-        int sbRes = getResources().getIdentifier("status_bar_height", "dimen", "android");
-        if (sbRes > 0) {
-            statusBarHeight = getResources().getDimensionPixelSize(sbRes);
-        }
+        mPalette = Palette.resolve(this);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setBackgroundColor(backgroundColor());
+        scroll.setOverScrollMode(View.OVER_SCROLL_ALWAYS);
+        scroll.setBackgroundColor(mPalette.bg);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(16) + statusBarHeight, dp(16), dp(48));
+        root.setClipToPadding(false);
+        root.setPadding(dp(18), dp(20), dp(18), dp(36));
         scroll.addView(root, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 标题 + 版本
-        TextView title = new TextView(this);
-        title.setText("MiFitnessAdAway");
-        title.setTextSize(24);
-        title.setTextColor(textColor());
-        root.addView(title);
+        root.addView(buildHeader());
+        root.addView(buildHeroCard(), cardMargins(dp(14)));
 
-        TextView ver = new TextView(this);
-        ver.setText("版本 " + getVersionName() + " · 修改后需重启运动健康生效");
-        ver.setTextSize(12);
-        ver.setTextColor(subTextColor());
-        ver.setPadding(0, dp(4), 0, dp(14));
-        root.addView(ver);
-
-        // 顶部卡：启用摘要 + 总开关（总开关单独成栏，不放进取广告组）
-        LinearLayout topCard = new LinearLayout(this);
-        topCard.setOrientation(LinearLayout.VERTICAL);
-        topCard.setBackground(roundedCard());
-
-        mSummary = new TextView(this);
-        mSummary.setTextSize(17);
-        mSummary.setTextColor(textColor());
-        mSummary.setText("正在读取设置…");
-        mSummary.setPadding(dp(16), dp(14), dp(16), dp(6));
-        topCard.addView(mSummary);
-
-        TextView summaryHint = new TextView(this);
-        summaryHint.setTextSize(12);
-        summaryHint.setTextColor(subTextColor());
-        summaryHint.setPadding(dp(16), 0, dp(16), dp(2));
-        summaryHint.setText("「调试日志」「隐藏桌面图标」「勿扰同步」不受总开关影响");
-        topCard.addView(summaryHint);
-
-        TextView dndHint = new TextView(this);
-        dndHint.setTextSize(12);
-        dndHint.setTextColor(subTextColor());
-        dndHint.setPadding(dp(16), 0, dp(16), dp(10));
-        dndHint.setText("勿扰同步需先在系统设置给运动健康授予「勿扰访问权限」，否则手机侧不会随手环切换");
-        topCard.addView(dndHint);
-
-        LinearLayout masterBox = new LinearLayout(this);
-        masterBox.setOrientation(LinearLayout.VERTICAL);
-        topCard.addView(masterBox);
-        addRow(masterBox, "总开关（启用去广告）", Prefs.KEY_ENABLE_ALL, true);
-        addCardWithMargin(root, topCard);
-
-        // 其余按界面分类（顺序＝用户使用路径）
         addGroup(root, "开屏与弹窗", new String[][]{
                 {"开屏广告", Prefs.KEY_ENABLE_SPLASH},
                 {"应用更新弹窗", Prefs.KEY_ENABLE_APP_UPDATE},
                 {"会员推广弹窗", Prefs.KEY_ENABLE_VIP_POPUP},
-        });
+        }, null);
         addGroup(root, "健康页", new String[][]{
                 {"推广横幅（好物精选/运营轮播）", Prefs.KEY_ENABLE_HEALTH_BANNER},
-        });
+        }, null);
         addGroup(root, "我的页", new String[][]{
                 {"我的界面 VIP 会员卡", Prefs.KEY_ENABLE_MINE_VIP},
                 {"我的界面健康问诊卡", Prefs.KEY_ENABLE_MINE_DOCTOR},
-        });
+        }, null);
         addGroup(root, "运动页", new String[][]{
                 {"运动界面轮播卡片", Prefs.KEY_ENABLE_SPORT_BANNER},
                 {"运动界面运营卡片（训练指标以下）", Prefs.KEY_ENABLE_SPORT_CARDS},
-        });
+        }, null);
         addGroup(root, "设备页", new String[][]{
                 {"设备红点（底部tab/系统设置入口）", Prefs.KEY_ENABLE_DEVICE_RED_DOT},
-                {"勿扰同步（手机 ↔ 手环）", Prefs.KEY_ENABLE_DND_SYNC},
-        });
+                {"勿扰同步（手机 ↔ 手环，需授勿扰权限）", Prefs.KEY_ENABLE_DND_SYNC},
+        }, null);
         addGroup(root, "健康详情页", new String[][]{
                 {"健康问诊卡片（睡眠/心率/血氧/压力）", Prefs.KEY_ENABLE_HEALTH_CONSULT},
                 {"睡眠界面研究/改善卡片", Prefs.KEY_ENABLE_SLEEP_CARDS},
                 {"个性化减重方案栏（体重页）", Prefs.KEY_ENABLE_WEIGHT_PLAN},
-        });
+        }, null);
         addGroup(root, "表盘", new String[][]{
                 {"表盘自动导出（实验）", Prefs.KEY_ENABLE_FACE_EXPORT},
         }, this::addExportLocationRow);
@@ -230,263 +167,589 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
                 {"反 hook 检测", Prefs.KEY_ENABLE_ANTI_DETECT},
                 {"调试日志", Prefs.KEY_DEBUG_LOG},
                 {"隐藏桌面图标", Prefs.KEY_HIDE_ICON},
-        });
+        }, null);
 
         setContentView(scroll);
+        setupEdgeToEdge(root);
         updateSummary();
     }
 
-    /** 卡片之间留间距后加入根容器 */
-    private void addCardWithMargin(LinearLayout root, View card) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(12);
-        root.addView(card, lp);
+    @Override
+    protected void onStart() {
+        super.onStart();
+        mMainHandler.removeCallbacks(mBindTimeoutTask);
+        if (mBindState != BIND_ACTIVE) {
+            mBindState = BIND_CONNECTING;
+            updateSummary();
+            mMainHandler.postDelayed(mBindTimeoutTask, BIND_TIMEOUT_MS);
+        }
+        ((MiFitnessApp) getApplication()).addServiceStateListener(this, true);
     }
 
-    /**
-     * 一组开关卡片：点标题行折叠/展开（状态持久化），组内行间细线分隔。
-     * items 为 {显示名, 设置键} 数组。
-     */
-    private void addGroup(LinearLayout root, final String groupTitle, String[][] items) {
-        addGroup(root, groupTitle, items, null);
+    @Override
+    protected void onStop() {
+        mMainHandler.removeCallbacks(mBindTimeoutTask);
+        ((MiFitnessApp) getApplication()).removeServiceStateListener(this);
+        super.onStop();
     }
 
-    /**
-     * 一组开关卡片。extraRows 非空时，在开关行之后追加自定义行
-     * （用于「导出位置」这类点开对话框而非开关的条目）。
-     */
-    private void addGroup(LinearLayout root, final String groupTitle, String[][] items,
-                          ExtraRows extraRows) {
-        final SharedPreferences ui = getSharedPreferences(UI_PREFS, MODE_PRIVATE);
-        final String collapseKey = "collapsed_" + groupTitle;
+    @Override
+    public void onServiceBind(XposedService service) {
+        mService = service;
+        mRemotePrefs = service.getRemotePreferences(Prefs.GROUP);
+        runOnUiThread(() -> {
+            mMainHandler.removeCallbacks(mBindTimeoutTask);
+            SharedPreferences sp = remotePrefs();
+            if (sp == null) {
+                return;
+            }
+            mBindingDefaults = true;
+            for (Map.Entry<String, PillSwitch> entry : mSwitches.entrySet()) {
+                String key = entry.getKey();
+                boolean checked;
+                if (Prefs.KEY_HIDE_ICON.equals(key)) {
+                    checked = !isLauncherIconEnabled();
+                } else if (Prefs.KEY_ENABLE_FACE_EXPORT.equals(key)
+                        || Prefs.KEY_ENABLE_DND_SYNC.equals(key)) {
+                    checked = sp.getBoolean(key, false);
+                } else {
+                    checked = sp.getBoolean(key, true);
+                }
+                entry.getValue().setChecked(checked, false);
+            }
+            mBindingDefaults = false;
+            mBindState = BIND_ACTIVE;
+            if (mExportPathView != null) {
+                mExportPathView.setText(currentExportPath());
+            }
+            updateSummary();
+        });
+    }
+
+    @Override
+    public void onServiceDied(XposedService service) {
+        mService = null;
+        mRemotePrefs = null;
+        runOnUiThread(() -> {
+            mBindState = BIND_INACTIVE;
+            updateSummary();
+        });
+    }
+
+    // ===================== Edge-to-Edge =====================
+
+    private void setupEdgeToEdge(View root) {
+        Window w = getWindow();
+        w.setStatusBarColor(Color.TRANSPARENT);
+        w.setNavigationBarColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= 29) {
+            w.setNavigationBarContrastEnforced(false);
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            w.setDecorFitsSystemWindows(false);
+            WindowInsetsController wic = w.getInsetsController();
+            if (wic != null) {
+                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                wic.setSystemBarsAppearance(mPalette.dark ? 0 : mask, mask);
+            }
+        } else {
+            int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+            if (!mPalette.dark) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                        | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            w.getDecorView().setSystemUiVisibility(flags);
+        }
+
+        final int hPad = dp(18);
+        final int topBase = dp(20);
+        final int bottomBase = dp(36);
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int top;
+            int bottom;
+            if (Build.VERSION.SDK_INT >= 30) {
+                Insets sys = insets.getInsets(WindowInsets.Type.systemBars());
+                top = sys.top;
+                bottom = sys.bottom;
+            } else {
+                top = insets.getSystemWindowInsetTop();
+                bottom = insets.getSystemWindowInsetBottom();
+            }
+            v.setPadding(hPad, topBase + top, hPad, bottomBase + bottom);
+            return insets;
+        });
+        root.requestApplyInsets();
+    }
+
+    // ===================== 顶部标题与主控 Hero 卡片 =====================
+
+    private View buildHeader() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(2), 0, dp(2), dp(16));
+
+        TextView title = new TextView(this);
+        title.setText("MiFitnessAdAway");
+        title.setTextSize(26);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setLetterSpacing(-0.02f);
+        title.setTextColor(mPalette.textPrimary);
+        box.addView(title);
+
+        LinearLayout badges = new LinearLayout(this);
+        badges.setOrientation(LinearLayout.HORIZONTAL);
+        badges.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(8);
+        box.addView(badges, blp);
+
+        TextView verPill = new TextView(this);
+        verPill.setText("v" + getVersionName());
+        verPill.setTextSize(12);
+        verPill.setTypeface(Typeface.DEFAULT_BOLD);
+        verPill.setTextColor(mPalette.textSecondary);
+        verPill.setPadding(dp(10), dp(4), dp(10), dp(4));
+        verPill.setBackground(pillDrawable(mPalette.pillBg));
+        badges.addView(verPill);
+
+        LinearLayout statusPill = new LinearLayout(this);
+        statusPill.setOrientation(LinearLayout.HORIZONTAL);
+        statusPill.setGravity(Gravity.CENTER_VERTICAL);
+        statusPill.setPadding(dp(10), dp(4), dp(10), dp(4));
+        statusPill.setBackground(pillDrawable(mPalette.pillBg));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.leftMargin = dp(8);
+        badges.addView(statusPill, slp);
+
+        mStatusDot = new View(this);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(7), dp(7));
+        dlp.rightMargin = dp(6);
+        statusPill.addView(mStatusDot, dlp);
+
+        mStatusLabel = new TextView(this);
+        mStatusLabel.setTextSize(12);
+        mStatusLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        statusPill.addView(mStatusLabel);
+
+        return box;
+    }
+
+    private void applyStatusBadge() {
+        if (mStatusDot == null || mStatusLabel == null) {
+            return;
+        }
+        int color;
+        String text;
+        if (mBindState == BIND_ACTIVE) {
+            color = mPalette.statusGreen;
+            text = "已激活";
+        } else if (mBindState == BIND_CONNECTING) {
+            color = mPalette.statusNeutral;
+            text = "连接中";
+        } else {
+            color = mPalette.statusAmber;
+            text = "未激活";
+        }
+        GradientDrawable dot = new GradientDrawable();
+        dot.setShape(GradientDrawable.OVAL);
+        dot.setColor(color);
+        mStatusDot.setBackground(dot);
+        mStatusLabel.setText(text);
+        mStatusLabel.setTextColor(color);
+    }
+
+    private View buildHeroCard() {
+        mHeroCard = new LinearLayout(this);
+        mHeroCard.setOrientation(LinearLayout.VERTICAL);
+        mHeroCard.setPadding(dp(20), dp(18), dp(20), dp(16));
+        mLastHeroBgColor = mPalette.heroOffBg;
+        mHeroCard.setBackground(rippleCard(mLastHeroBgColor, dp(22)));
+
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        mHeroTitle = new TextView(this);
+        mHeroTitle.setTextSize(18);
+        mHeroTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        mHeroTitle.setText("正在读取设置…");
+        texts.addView(mHeroTitle);
+
+        mHeroCount = new TextView(this);
+        mHeroCount.setTextSize(13);
+        mHeroCount.setPadding(0, dp(3), 0, 0);
+        mHeroCount.setText("等待连接 LSPosed 框架服务");
+        texts.addView(mHeroCount);
+
+        topRow.addView(texts);
+
+        PillSwitch masterSwitch = new PillSwitch(this, mPalette);
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        swLp.leftMargin = dp(12);
+        topRow.addView(masterSwitch, swLp);
+        mHeroCard.addView(topRow);
+
+        mHeroHint = new TextView(this);
+        mHeroHint.setTextSize(12);
+        mHeroHint.setPadding(0, dp(10), 0, 0);
+        mHeroHint.setText("修改免重启实时生效 · 勿扰同步 / 调试日志 / 隐藏图标不受总开关影响");
+        mHeroCard.addView(mHeroHint);
+
+        bindSwitch(Prefs.KEY_ENABLE_ALL, masterSwitch, mHeroCard);
+        return mHeroCard;
+    }
+
+    // ===================== 分组卡片与开关行 =====================
+
+    private interface ExtraRows {
+        void add(LinearLayout container);
+    }
+
+    private void addGroup(LinearLayout root, String groupTitle, String[][] items, ExtraRows extraRows) {
+        SharedPreferences ui = getSharedPreferences(UI_PREFS, MODE_PRIVATE);
+        String collapseKey = "collapsed_" + groupTitle;
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(roundedCard());
+        card.setBackground(roundedRect(mPalette.card, dp(20)));
+        card.setClipToOutline(true);
 
-        // 标题行（可点，折叠/展开）
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(16), dp(14), dp(16), dp(14));
+        header.setMinimumHeight(dp(52));
+        header.setPadding(dp(18), dp(12), dp(16), dp(12));
+        header.setBackground(rippleMask());
 
         TextView tvTitle = new TextView(this);
         tvTitle.setText(groupTitle);
-        tvTitle.setTextSize(15);
-        tvTitle.setTextColor(subTextColor());
+        tvTitle.setTextSize(14);
+        tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        tvTitle.setTextColor(mPalette.textSecondary);
         tvTitle.setLayoutParams(new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         header.addView(tvTitle);
 
-        final TextView arrow = new TextView(this);
-        arrow.setTextSize(13);
-        arrow.setTextColor(subTextColor());
-        header.addView(arrow);
+        TextView countBadge = new TextView(this);
+        countBadge.setTextSize(11);
+        countBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        countBadge.setTextColor(mPalette.textSecondary);
+        countBadge.setPadding(dp(8), dp(2), dp(8), dp(2));
+        countBadge.setBackground(pillDrawable(mPalette.pillBg));
+        header.addView(countBadge);
+
+        TextView chevron = new TextView(this);
+        chevron.setText("▾");
+        chevron.setTextSize(14);
+        chevron.setTextColor(mPalette.textSecondary);
+        chevron.setPadding(dp(8), 0, dp(2), 0);
+        header.addView(chevron);
         card.addView(header);
 
-        // 组内容器
-        final LinearLayout container = new LinearLayout(this);
+        LinearLayout container = new LinearLayout(this);
         container.setOrientation(LinearLayout.VERTICAL);
+        String[] groupKeys = new String[items.length];
         for (int i = 0; i < items.length; i++) {
-            final String label = items[i][0];
-            final String key = items[i][1];
-            final boolean last = (i == items.length - 1) && extraRows == null;
-            addRow(container, label, key, last);
+            groupKeys[i] = items[i][1];
+            addRow(container, items[i][0], items[i][1], i > 0);
         }
         if (extraRows != null) {
             extraRows.add(container);
         }
         card.addView(container);
 
-        final boolean collapsed = ui.getBoolean(collapseKey, false);
-        applyCollapse(container, arrow, collapsed);
+        mGroupCounters.add(new GroupCounter(countBadge, groupKeys));
 
-        // 折叠监听：只挂标题行（子控件也挂会导致一次点击多次回调、状态被翻回原样）
+        boolean collapsed = ui.getBoolean(collapseKey, false);
+        container.setVisibility(collapsed ? View.GONE : View.VISIBLE);
+        chevron.setRotation(collapsed ? -90f : 0f);
+
         header.setClickable(true);
-        header.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                // 可见 → 本次要收起；已收起 → 本次要展开
-                boolean nextCollapsed = container.getVisibility() == View.VISIBLE;
-                applyCollapse(container, arrow, nextCollapsed);
-                getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit()
-                        .putBoolean(collapseKey, nextCollapsed).apply();
-            }
+        header.setOnClickListener(v -> {
+            boolean nextCollapsed = container.getVisibility() == View.VISIBLE;
+            container.setVisibility(nextCollapsed ? View.GONE : View.VISIBLE);
+            chevron.animate().rotation(nextCollapsed ? -90f : 0f).setDuration(180L).start();
+            getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(collapseKey, nextCollapsed).apply();
         });
 
-        addCardWithMargin(root, card);
+        root.addView(card, cardMargins(dp(14)));
     }
 
-    /** 卡片内追加自定义行的回调 */
-    private interface ExtraRows {
-        void add(LinearLayout container);
-    }
-
-    /**
-     * 「导出位置」行：右侧显示当前相对路径，点开对话框输入新位置。
-     * 位置是相对公共存储的路径（如 Download/表盘导出），可多级、可中文；
-     * 写入走 MediaStore Files 集合，免权限。
-     */
-    private void addExportLocationRow(LinearLayout container) {
-        // 分隔线（与上一行分隔）
-        View divider = new View(this);
-        divider.setBackgroundColor(dividerColor());
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.5f)));
-        dlp.leftMargin = dp(16);
-        dlp.rightMargin = dp(16);
-        container.addView(divider, dlp);
-
+    private void addRow(LinearLayout container, String label, String key, boolean withTopDivider) {
+        if (withTopDivider) {
+            addInsetDivider(container);
+        }
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(16), dp(14), dp(16), dp(14));
-        row.setBackgroundColor(Color.TRANSPARENT);
+        row.setMinimumHeight(dp(54));
+        row.setPadding(dp(18), dp(12), dp(18), dp(12));
+        row.setBackground(rippleMask());
 
         TextView tv = new TextView(this);
-        tv.setText("导出位置");
+        tv.setText(label);
         tv.setTextSize(15);
-        tv.setTextColor(textColor());
+        tv.setTextColor(mPalette.textPrimary);
         tv.setLayoutParams(new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         row.addView(tv);
 
-        final TextView value = new TextView(this);
-        value.setTextSize(14);
-        value.setTextColor(subTextColor());
-        value.setText(currentExportPath());
-        row.addView(value);
-        exportPathView = value;
+        PillSwitch sw = new PillSwitch(this, mPalette);
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        swLp.leftMargin = dp(12);
+        row.addView(sw, swLp);
 
-        row.setClickable(true);
-        row.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showExportPathDialog();
+        container.addView(row);
+        bindSwitch(key, sw, row);
+    }
+
+    private void bindSwitch(String key, PillSwitch sw, View clickableRow) {
+        mSwitches.put(key, sw);
+        mRows.put(key, clickableRow);
+
+        clickableRow.setClickable(true);
+        clickableRow.setOnClickListener(v -> {
+            if (sw.isEnabled()) {
+                sw.toggle();
             }
         });
+
+        sw.setOnCheckedChangeListener((button, isChecked) -> {
+            if (mBindingDefaults) {
+                return;
+            }
+            SharedPreferences sp = remotePrefs();
+            if (sp != null) {
+                sp.edit().putBoolean(key, isChecked).apply();
+            }
+            if (Prefs.KEY_HIDE_ICON.equals(key)) {
+                applyLauncherIcon(!isChecked);
+            }
+            if (Prefs.KEY_ENABLE_FACE_EXPORT.equals(key) && isChecked) {
+                showFaceExportNotice();
+            }
+            updateSummary();
+        });
+    }
+
+    private void addInsetDivider(LinearLayout container) {
+        View divider = new View(this);
+        divider.setBackgroundColor(mPalette.divider);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.5f)));
+        dlp.leftMargin = dp(18);
+        dlp.rightMargin = dp(18);
+        container.addView(divider, dlp);
+    }
+
+    private void addExportLocationRow(LinearLayout container) {
+        addInsetDivider(container);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(54));
+        row.setPadding(dp(18), dp(12), dp(18), dp(12));
+        row.setBackground(rippleMask());
+
+        TextView tv = new TextView(this);
+        tv.setText("导出位置");
+        tv.setTextSize(15);
+        tv.setTextColor(mPalette.textPrimary);
+        tv.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(tv);
+
+        TextView value = new TextView(this);
+        value.setTextSize(13);
+        value.setTextColor(mPalette.textSecondary);
+        value.setText(currentExportPath());
+        row.addView(value);
+        mExportPathView = value;
+
+        TextView arrow = new TextView(this);
+        arrow.setText("›");
+        arrow.setTextSize(17);
+        arrow.setTextColor(mPalette.textSecondary);
+        arrow.setPadding(dp(6), 0, 0, 0);
+        row.addView(arrow);
+
+        row.setClickable(true);
+        row.setOnClickListener(v -> showExportPathDialog());
         container.addView(row);
     }
 
-    /** 位置行右侧的当前值（onServiceBind 后刷新） */
-    private TextView exportPathView;
+    // ===================== 状态同步与摘要刷新 =====================
 
-    /** 获取缓存的 RemotePreferences，避免重复 IPC 获取 */
-    private SharedPreferences remotePrefs() {
-        if (mRemotePrefs == null && mService != null) {
-            mRemotePrefs = mService.getRemotePreferences(Prefs.GROUP);
+    private void updateSummary() {
+        applyStatusBadge();
+
+        PillSwitch master = mSwitches.get(Prefs.KEY_ENABLE_ALL);
+        boolean masterOn = master == null || master.isChecked();
+
+        int adOn = 0;
+        for (String k : AD_KEYS) {
+            PillSwitch s = mSwitches.get(k);
+            if (s != null && s.isChecked()) {
+                adOn++;
+            }
         }
-        return mRemotePrefs;
+
+        if (mHeroCard != null) {
+            boolean activeOn = mBindState == BIND_ACTIVE && masterOn;
+            int targetBg = activeOn ? mPalette.heroOnBg : mPalette.heroOffBg;
+            if (targetBg != mLastHeroBgColor) {
+                mLastHeroBgColor = targetBg;
+                mHeroCard.setBackground(rippleCard(targetBg, dp(22)));
+            }
+            mHeroTitle.setTextColor(activeOn ? mPalette.heroOnText : mPalette.textPrimary);
+            mHeroCount.setTextColor(activeOn ? mPalette.heroOnSub : mPalette.textSecondary);
+            mHeroHint.setTextColor(activeOn ? mPalette.heroOnSub : mPalette.textSecondary);
+            if (mBindState == BIND_CONNECTING) {
+                mHeroTitle.setText("正在读取设置…");
+                mHeroCount.setText("等待连接 LSPosed 框架服务");
+            } else if (mBindState == BIND_INACTIVE) {
+                mHeroTitle.setText("模块未激活");
+                mHeroCount.setText("请在 LSPosed 中启用本模块并勾选运动健康");
+            } else if (masterOn) {
+                mHeroTitle.setText("防护已开启");
+                mHeroCount.setText("已启用 " + adOn + " / " + AD_KEYS.length + " 项广告清理");
+            } else {
+                mHeroTitle.setText("防护已停用");
+                mHeroCount.setText("总开关已关闭（独立功能不受影响）");
+            }
+        }
+
+        boolean itemsEnabled = mBindState != BIND_ACTIVE || masterOn;
+        for (String k : DIMMED_KEYS) {
+            PillSwitch s = mSwitches.get(k);
+            View row = mRows.get(k);
+            if (s != null) {
+                s.setEnabled(itemsEnabled);
+            }
+            if (row != null) {
+                row.setEnabled(itemsEnabled);
+                row.setAlpha(itemsEnabled ? 1f : 0.42f);
+            }
+        }
+
+        for (GroupCounter gc : mGroupCounters) {
+            int on = 0;
+            for (String k : gc.keys) {
+                PillSwitch s = mSwitches.get(k);
+                if (s != null && s.isChecked()) {
+                    on++;
+                }
+            }
+            gc.badge.setText(on + "/" + gc.keys.length);
+        }
     }
 
-    /** 当前导出位置：未连框架前给默认值，连上后读 RemotePreferences */
+    // ===================== 表盘导出路径配置 =====================
+
+    private SharedPreferences remotePrefs() {
+        SharedPreferences sp = mRemotePrefs;
+        XposedService svc = mService;
+        if (sp == null && svc != null) {
+            sp = svc.getRemotePreferences(Prefs.GROUP);
+            mRemotePrefs = sp;
+        }
+        return sp;
+    }
+
     private String currentExportPath() {
         SharedPreferences sp = remotePrefs();
         if (sp == null) {
-            return "Download";
+            return DEFAULT_EXPORT_PATH;
         }
-        String v = sp.getString(Prefs.KEY_EXPORT_PATH, "Download");
-        return (v == null || v.trim().isEmpty()) ? "Download" : v.trim();
+        String v = sp.getString(Prefs.KEY_EXPORT_PATH, DEFAULT_EXPORT_PATH);
+        return (v == null || v.trim().isEmpty()) ? DEFAULT_EXPORT_PATH : v.trim();
     }
 
-    /**
-     * 导出位置对话框：一个输入框（相对路径）+ 确定/取消 + 恢复默认。
-     * 改完位置后询问是否把已导出的表盘重新导一份到新位置（重置去重标记，
-     * 通过 KEY_EXPORT_RESET_TOKEN 递增跨进程通知目标进程）。
-     */
     private void showExportPathDialog() {
-        final android.widget.EditText input = new android.widget.EditText(this);
+        EditText input = new EditText(this);
         input.setText(currentExportPath());
         input.setSelection(input.getText().length());
         input.setHint("例如 Download/表盘导出");
         input.setSingleLine(true);
 
         int pad = dp(20);
-        android.widget.FrameLayout box = new android.widget.FrameLayout(this);
+        FrameLayout box = new FrameLayout(this);
         box.setPadding(pad, dp(8), pad, 0);
-        box.addView(input, new android.widget.FrameLayout.LayoutParams(
+        box.addView(input, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         new AlertDialog.Builder(this)
                 .setTitle("表盘导出位置")
-                .setMessage("相对内部存储的路径，首级目录只能是 Download 或 Documents，"
-                        + "可多级、可中文。\n"
+                .setMessage("相对内部存储的路径，首级目录只能是 Download 或 Documents，可多级、可中文。\n"
                         + "例：Download/表盘导出、Documents/2026/表盘\n"
-                        + "（免权限：走系统媒体库写入；其他首级目录系统不允许，会自动回退 Download）")
+                        + "（免权限：走系统媒体库写入；其他首级目录会自动回退 Download）")
                 .setView(box)
-                .setPositiveButton("确定", new android.content.DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(android.content.DialogInterface dialog, int which) {
-                        String oldPath = currentExportPath();
-                        String newPath = normalizeExportPath(input.getText().toString());
-                        if (newPath.equals(oldPath)) {
-                            return;
-                        }
-                        SharedPreferences sp = remotePrefs();
-                        if (sp != null) {
-                            sp.edit().putString(Prefs.KEY_EXPORT_PATH, newPath).apply();
-                        }
-                        if (exportPathView != null) {
-                            exportPathView.setText(newPath);
-                        }
-                        askReExport(newPath);
+                .setPositiveButton("确定", (dialog, which) -> {
+                    String oldPath = currentExportPath();
+                    String newPath = normalizeExportPath(input.getText().toString());
+                    if (newPath.equals(oldPath)) {
+                        return;
                     }
+                    saveExportPath(newPath);
                 })
                 .setNegativeButton("取消", null)
-                .setNeutralButton("恢复默认", new android.content.DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(android.content.DialogInterface dialog, int which) {
-                        SharedPreferences sp = remotePrefs();
-                        if (sp != null) {
-                            sp.edit().putString(Prefs.KEY_EXPORT_PATH, "Download").apply();
-                        }
-                        if (exportPathView != null) {
-                            exportPathView.setText("Download");
-                        }
-                        askReExport("Download");
-                    }
-                })
+                .setNeutralButton("恢复默认", (dialog, which) -> saveExportPath(DEFAULT_EXPORT_PATH))
                 .show();
     }
 
-    /** 换位置后询问是否重导：是 → 递增重导信号，目标进程下次扫描清标记重新导出 */
-    private void askReExport(final String newPath) {
+    private void saveExportPath(String newPath) {
+        SharedPreferences sp = remotePrefs();
+        if (sp != null) {
+            sp.edit().putString(Prefs.KEY_EXPORT_PATH, newPath).apply();
+        }
+        if (mExportPathView != null) {
+            mExportPathView.setText(newPath);
+        }
+        askReExport(newPath);
+    }
+
+    private void askReExport(String newPath) {
         new AlertDialog.Builder(this)
                 .setTitle("重新导出？")
                 .setMessage("已导出过的表盘默认不会重复导出。\n"
                         + "要把它们重新导一份到「" + newPath + "」吗？\n\n"
                         + "选「重新导出」后，下次打开运动健康“我的”页即开始。")
-                .setPositiveButton("重新导出", new android.content.DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(android.content.DialogInterface dialog, int which) {
-                        SharedPreferences sp = remotePrefs();
-                        if (sp != null) {
-                            int token = sp.getInt(Prefs.KEY_EXPORT_RESET_TOKEN, 0) + 1;
-                            sp.edit().putInt(Prefs.KEY_EXPORT_RESET_TOKEN, token).apply();
-                        }
-                        android.widget.Toast.makeText(SettingsActivity.this,
-                                "已安排重新导出，重启运动健康后打开“我的”页触发",
-                                android.widget.Toast.LENGTH_LONG).show();
+                .setPositiveButton("重新导出", (dialog, which) -> {
+                    SharedPreferences sp = remotePrefs();
+                    if (sp != null) {
+                        int token = sp.getInt(Prefs.KEY_EXPORT_RESET_TOKEN, 0) + 1;
+                        sp.edit().putInt(Prefs.KEY_EXPORT_RESET_TOKEN, token).apply();
                     }
+                    Toast.makeText(this, "已安排重新导出，下次打开运动健康“我的”页触发",
+                            Toast.LENGTH_LONG).show();
                 })
                 .setNegativeButton("不用", null)
                 .show();
     }
 
-    /**
-     * 与 hook 侧同规则地规范化路径：去首尾斜杠、归一斜杠、剔除非法字符与 . / ..，
-     * 并校验首级目录必须在 Download / Documents 里（系统只允许这两个），否则回退 Download。
-     */
     private String normalizeExportPath(String raw) {
         if (raw == null) {
-            return "Download";
+            return DEFAULT_EXPORT_PATH;
         }
         String v = raw.trim().replace("\\", "/");
         StringBuilder sb = new StringBuilder();
         for (String seg : v.split("/")) {
             String s = seg.trim();
-            if (s.isEmpty() || s.equals(".") || s.equals("..")) {
+            if (s.isEmpty() || ".".equals(s) || "..".equals(s)) {
                 continue;
             }
             s = s.replaceAll("[\\\\:*?\"<>|\\x00-\\x1f]", "_");
@@ -500,16 +763,14 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
         }
         String out = sb.toString();
         if (out.isEmpty()) {
-            return "Download";
-        }
-        String root = out.split("/")[0];
-        if (!"Download".equals(root) && !"Documents".equals(root)) {
-            android.widget.Toast.makeText(this,
-                    "首级目录只能是 Download 或 Documents，已回退为 Download",
-                    android.widget.Toast.LENGTH_LONG).show();
-            return "Download";
+            return DEFAULT_EXPORT_PATH;
         }
         String[] parts = out.split("/");
+        if (!"Download".equals(parts[0]) && !"Documents".equals(parts[0])) {
+            Toast.makeText(this, "首级目录只能是 Download 或 Documents，已回退为 Download",
+                    Toast.LENGTH_LONG).show();
+            return DEFAULT_EXPORT_PATH;
+        }
         if (parts.length > 6) {
             StringBuilder trimmed = new StringBuilder();
             for (int i = 0; i < 6; i++) {
@@ -518,196 +779,11 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
                 }
                 trimmed.append(parts[i]);
             }
-            out = trimmed.toString();
+            return trimmed.toString();
         }
         return out;
     }
 
-    private void applyCollapse(LinearLayout container, TextView arrow, boolean collapsed) {
-        container.setVisibility(collapsed ? View.GONE : View.VISIBLE);
-        arrow.setText(collapsed ? "展开 ▸" : "收起 ▾");
-    }
-
-    /** 单行开关：左标题右 Switch，末行不加分隔线 */
-    private void addRow(LinearLayout container, String label, final String key, boolean last) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(16), dp(10), dp(16), dp(10));
-
-        TextView tv = new TextView(this);
-        tv.setText(label);
-        tv.setTextSize(15);
-        tv.setTextColor(textColor());
-        tv.setLayoutParams(new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        row.addView(tv);
-
-        final Switch sw = new Switch(this);
-        sw.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        row.addView(sw);
-
-        container.addView(row);
-        if (!last) {
-            View divider = new View(this);
-            divider.setBackgroundColor(dividerColor());
-            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.5f)));
-            dlp.leftMargin = dp(16);
-            dlp.rightMargin = dp(16);
-            container.addView(divider, dlp);
-        }
-
-        switches.put(key, sw);
-        rows.put(key, row);
-
-        sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            @Override
-            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                if (mBindingDefaults) {
-                    return;
-                }
-                SharedPreferences sp = remotePrefs();
-                if (sp != null) {
-                    sp.edit().putBoolean(key, isChecked).apply();
-                }
-                // 隐藏桌面图标：开关开启 = 隐藏，关闭 = 显示（即时生效，无需重启）
-                if (Prefs.KEY_HIDE_ICON.equals(key)) {
-                    applyLauncherIcon(!isChecked);
-                }
-                // 表盘导出：用户手动打开时弹说明（初始化回填不弹）
-                if (Prefs.KEY_ENABLE_FACE_EXPORT.equals(key) && isChecked) {
-                    showFaceExportNotice();
-                }
-                // 总开关变化会带动其他开关置灰与摘要，统一刷新
-                updateSummary();
-            }
-        });
-    }
-
-    /**
-     * 刷新摘要与置灰：
-     * - 摘要只数去广告类子开关；总开关关闭时显示已停用
-     * - 置灰范围 = 去广告类 + 表盘导出（调试日志/隐藏图标保持可点）
-     */
-    private void updateSummary() {
-        if (mSummary == null) {
-            return;
-        }
-        if (!mBound) {
-            mSummary.setText("正在读取设置…");
-            return;
-        }
-        Switch master = switches.get(Prefs.KEY_ENABLE_ALL);
-        boolean masterOn = master == null || master.isChecked();
-        int on = 0;
-        for (String k : AD_KEYS) {
-            Switch s = switches.get(k);
-            if (s != null && s.isChecked()) {
-                on++;
-            }
-        }
-        if (masterOn) {
-            mSummary.setText("已启用 " + on + "/" + AD_KEYS.length + " 项广告清理");
-        } else {
-            mSummary.setText("已全部停用（总开关关闭）");
-        }
-        for (String k : DIMMED_KEYS) {
-            Switch s = switches.get(k);
-            View row = rows.get(k);
-            if (s != null) {
-                s.setEnabled(masterOn);
-            }
-            if (row != null) {
-                row.setAlpha(masterOn ? 1f : 0.4f);
-            }
-        }
-    }
-
-    private String getVersionName() {
-        try {
-            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
-            return pi.versionName;
-        } catch (Exception e) {
-            return "?";
-        }
-    }
-
-    /**
-     * 设置桌面图标 alias（LauncherAlias）显隐。
-     * 注意：参数为「是否显示」——visible=true 启用图标，false 隐藏图标；
-     * 设置页开关的语义是「隐藏桌面图标」，故调用处传 !isChecked。
-     */
-    private void applyLauncherIcon(boolean visible) {
-        try {
-            android.content.ComponentName alias = new android.content.ComponentName(
-                    getPackageName(), getPackageName() + ".LauncherAlias");
-            getPackageManager().setComponentEnabledSetting(alias,
-                    visible
-                            ? android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-                            : android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
-                    android.content.pm.PackageManager.DONT_KILL_APP);
-            android.widget.Toast.makeText(this,
-                    visible ? "桌面图标已显示" : "桌面图标已隐藏（LSPosed 中仍可打开设置）",
-                    android.widget.Toast.LENGTH_SHORT).show();
-        } catch (Throwable t) {
-            android.widget.Toast.makeText(this, "图标切换失败: " + t.getMessage(),
-                    android.widget.Toast.LENGTH_SHORT).show();
-        }
-    }
-
-    @Override
-    protected void onStart() {
-        super.onStart();
-        ((MiFitnessApp) getApplication()).addServiceStateListener(this, true);
-    }
-
-    @Override
-    protected void onStop() {
-        ((MiFitnessApp) getApplication()).removeServiceStateListener(this);
-        super.onStop();
-    }
-
-    @Override
-    public void onServiceBind(XposedService service) {
-        mService = service;
-        mRemotePrefs = service.getRemotePreferences(Prefs.GROUP);
-        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                SharedPreferences sp = remotePrefs();
-                if (sp == null) {
-                    return;
-                }
-                mBindingDefaults = true;
-                for (Map.Entry<String, Switch> e : switches.entrySet()) {
-                    if (Prefs.KEY_HIDE_ICON.equals(e.getKey())) {
-                        // 开关语义=「隐藏图标」：图标显示(TRUE)时开关应 OFF
-                        e.getValue().setChecked(!isLauncherIconEnabled());
-                    } else if (Prefs.KEY_ENABLE_FACE_EXPORT.equals(e.getKey())
-                            || Prefs.KEY_ENABLE_DND_SYNC.equals(e.getKey())) {
-                        // 实验/独立开关默认关闭：必须显式取 false，否则回填成 ON，
-                        // 与 hook 侧（同样默认 false）不一致，界面会"骗人"
-                        e.getValue().setChecked(sp.getBoolean(e.getKey(), false));
-                    } else {
-                        e.getValue().setChecked(sp.getBoolean(e.getKey(), true));
-                    }
-                }
-                mBindingDefaults = false;
-                mBound = true;
-                if (exportPathView != null) {
-                    exportPathView.setText(currentExportPath());
-                }
-                updateSummary();
-            }
-        });
-    }
-
-    /**
-     * 表盘自动导出说明：用户手动打开开关时弹窗一次。
-     * 开关默认关闭（见 onServiceBind 回填），关闭后重开会再次提示。
-     */
     private void showFaceExportNotice() {
         new AlertDialog.Builder(this)
                 .setTitle("表盘自动导出（实验）")
@@ -716,36 +792,325 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
                         + "• 以“中文名_新ID.bin”存到 Download/ 目录\n"
                         + "• 可用第三方软件（如 AstroBox）导入手环\n"
                         + "• 导出 ID 自动防删除保护，同步不再被清掉\n"
-                        + "• 已导出缓存下次扫描自动清理\n"
-                        + "• 每次扫描经 Toast/通知告知结果\n\n"
+                        + "• 已导出缓存下次扫描自动清理\n\n"
                         + "使用步骤：\n"
-                        + "1. 此开关保持开启\n"
-                        + "2. 在运动健康里试用喜欢的表盘，等下载完成\n"
-                        + "3. 打开 App“我的”页，停留几秒触发扫描\n"
-                        + "4. 去手机 Download/ 目录，按“中文名_新ID.bin”找文件\n"
-                        + "5. 用 AstroBox 等第三方软件把文件导入手环\n\n"
-                        + "注意：通知需给运动健康开通知权限，Toast 始终有效；"
-                        + "已导出的不会重复导出。")
+                        + "1. 保持本开关开启并在运动健康试用表盘\n"
+                        + "2. 打开“我的”页停留几秒触发后台扫描\n"
+                        + "3. 前往导出目录导入手环")
                 .setPositiveButton("知道了", null)
                 .show();
     }
 
-    /** 桌面图标 alias 当前是否启用 */
+    // ===================== 桌面图标与版本 =====================
+
+    private String getVersionName() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return pi.versionName != null ? pi.versionName : "?";
+        } catch (Exception e) {
+            return "?";
+        }
+    }
+
+    private void applyLauncherIcon(boolean visible) {
+        try {
+            ComponentName alias = new ComponentName(
+                    getPackageName(), getPackageName() + ".LauncherAlias");
+            getPackageManager().setComponentEnabledSetting(alias,
+                    visible
+                            ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                            : PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                    PackageManager.DONT_KILL_APP);
+            Toast.makeText(this,
+                    visible ? "桌面图标已显示" : "桌面图标已隐藏（LSPosed 中仍可打开设置）",
+                    Toast.LENGTH_SHORT).show();
+        } catch (Throwable t) {
+            Toast.makeText(this, "图标切换失败: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private boolean isLauncherIconEnabled() {
         try {
-            android.content.ComponentName alias = new android.content.ComponentName(
+            ComponentName alias = new ComponentName(
                     getPackageName(), getPackageName() + ".LauncherAlias");
             int state = getPackageManager().getComponentEnabledSetting(alias);
-            return state != android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-                    && state != android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER;
+            return state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+                    && state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER;
         } catch (Throwable t) {
             return true;
         }
     }
 
-    @Override
-    public void onServiceDied(XposedService service) {
-        mService = null;
-        mRemotePrefs = null;
+    // ===================== 样式辅助 =====================
+
+    private int dp(float v) {
+        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    private LinearLayout.LayoutParams cardMargins(int bottomMargin) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = bottomMargin;
+        return lp;
+    }
+
+    private GradientDrawable roundedRect(int color, float radiusPx) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.RECTANGLE);
+        d.setCornerRadius(radiusPx);
+        d.setColor(color);
+        return d;
+    }
+
+    private GradientDrawable pillDrawable(int color) {
+        return roundedRect(color, dp(999));
+    }
+
+    private RippleDrawable rippleCard(int fillColor, float radiusPx) {
+        return new RippleDrawable(
+                ColorStateList.valueOf(mPalette.ripple),
+                roundedRect(fillColor, radiusPx),
+                roundedRect(Color.WHITE, radiusPx));
+    }
+
+    private RippleDrawable rippleMask() {
+        return new RippleDrawable(
+                ColorStateList.valueOf(mPalette.ripple),
+                null,
+                roundedRect(Color.WHITE, 0f));
+    }
+
+    private static final class GroupCounter {
+        final TextView badge;
+        final String[] keys;
+
+        GroupCounter(TextView badge, String[] keys) {
+            this.badge = badge;
+            this.keys = keys;
+        }
+    }
+
+    // ===================== Material You 3 / HyperOS 动态配色 =====================
+
+    private static final class Palette {
+        final boolean dark;
+        final int bg;
+        final int card;
+        final int accent;
+        final int heroOnBg;
+        final int heroOffBg;
+        final int heroOnText;
+        final int heroOnSub;
+        final int textPrimary;
+        final int textSecondary;
+        final int divider;
+        final int pillBg;
+        final int trackOff;
+        final int thumbOff;
+        final int thumbOn;
+        final int ripple;
+        final int statusGreen;
+        final int statusAmber;
+        final int statusNeutral;
+
+        private Palette(boolean dark, int bg, int card, int accent,
+                        int heroOnBg, int heroOffBg, int heroOnText, int heroOnSub,
+                        int textPrimary, int textSecondary, int divider, int pillBg,
+                        int trackOff, int thumbOff, int thumbOn, int ripple) {
+            this.dark = dark;
+            this.bg = bg;
+            this.card = card;
+            this.accent = accent;
+            this.heroOnBg = heroOnBg;
+            this.heroOffBg = heroOffBg;
+            this.heroOnText = heroOnText;
+            this.heroOnSub = heroOnSub;
+            this.textPrimary = textPrimary;
+            this.textSecondary = textSecondary;
+            this.divider = divider;
+            this.pillBg = pillBg;
+            this.trackOff = trackOff;
+            this.thumbOff = thumbOff;
+            this.thumbOn = thumbOn;
+            this.ripple = ripple;
+            this.statusGreen = dark ? 0xFF4ADE80 : 0xFF16A34A;
+            this.statusAmber = dark ? 0xFFFBBF24 : 0xFFD97706;
+            this.statusNeutral = textSecondary;
+        }
+
+        static Palette resolve(Context ctx) {
+            boolean dark = (ctx.getResources().getConfiguration().uiMode
+                    & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+            if (Build.VERSION.SDK_INT >= 31) {
+                if (dark) {
+                    return new Palette(
+                            true,
+                            ctx.getColor(android.R.color.system_neutral1_900),
+                            ctx.getColor(android.R.color.system_neutral1_800),
+                            ctx.getColor(android.R.color.system_accent1_300),
+                            ctx.getColor(android.R.color.system_accent1_800),
+                            ctx.getColor(android.R.color.system_neutral1_800),
+                            ctx.getColor(android.R.color.system_accent1_50),
+                            ctx.getColor(android.R.color.system_accent1_200),
+                            ctx.getColor(android.R.color.system_neutral1_50),
+                            ctx.getColor(android.R.color.system_neutral1_400),
+                            ctx.getColor(android.R.color.system_neutral1_700),
+                            ctx.getColor(android.R.color.system_neutral1_700),
+                            ctx.getColor(android.R.color.system_neutral1_600),
+                            ctx.getColor(android.R.color.system_neutral1_200),
+                            ctx.getColor(android.R.color.system_accent1_900),
+                            0x22FFFFFF);
+                }
+                return new Palette(
+                        false,
+                        ctx.getColor(android.R.color.system_neutral1_50),
+                        ctx.getColor(android.R.color.system_neutral1_0),
+                        ctx.getColor(android.R.color.system_accent1_600),
+                        ctx.getColor(android.R.color.system_accent1_100),
+                        ctx.getColor(android.R.color.system_neutral1_100),
+                        ctx.getColor(android.R.color.system_accent1_900),
+                        ctx.getColor(android.R.color.system_accent1_700),
+                        ctx.getColor(android.R.color.system_neutral1_900),
+                        ctx.getColor(android.R.color.system_neutral1_600),
+                        ctx.getColor(android.R.color.system_neutral1_200),
+                        ctx.getColor(android.R.color.system_neutral1_100),
+                        ctx.getColor(android.R.color.system_neutral1_300),
+                        ctx.getColor(android.R.color.system_neutral1_0),
+                        Color.WHITE,
+                        0x18000000);
+            }
+            if (dark) {
+                return new Palette(true,
+                        0xFF0F1115, 0xFF1A1D24, 0xFF6EA8FE,
+                        0xFF1A2B45, 0xFF1A1D24, 0xFFEAF2FF, 0xFFA3C2F0,
+                        0xFFF3F4F6, 0xFF9CA3AF, 0xFF282C35, 0xFF262A34,
+                        0xFF3E4452, 0xFFD1D5DB, 0xFF0A2E5C, 0x22FFFFFF);
+            }
+            return new Palette(false,
+                    0xFFF5F6F8, 0xFFFFFFFF, 0xFF0D6EFD,
+                    0xFFE8F1FF, 0xFFECEEF2, 0xFF0A2E5C, 0xFF3A5A8C,
+                    0xFF14171A, 0xFF6B7280, 0xFFE8EAEE, 0xFFEDF0F5,
+                    0xFFD0D5DD, 0xFFFFFFFF, Color.WHITE, 0x16000000);
+        }
+    }
+
+    // ===================== 轻量矢量动画胶囊开关（纯 Canvas，0 位图） =====================
+
+    private static final class PillSwitch extends View {
+
+        interface OnCheckedChangeListener {
+            void onCheckedChanged(PillSwitch sw, boolean isChecked);
+        }
+
+        private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF mTrackRect = new RectF();
+        private final int mWidthPx;
+        private final int mHeightPx;
+        private final int mTrackOn;
+        private final int mTrackOff;
+        private final int mThumbOff;
+        private final int mThumbOn;
+
+        private boolean mChecked;
+        private float mProgress;
+        private ValueAnimator mAnim;
+        private OnCheckedChangeListener mListener;
+
+        PillSwitch(Context ctx, Palette p) {
+            super(ctx);
+            float d = ctx.getResources().getDisplayMetrics().density;
+            mWidthPx = (int) (48f * d + 0.5f);
+            mHeightPx = (int) (28f * d + 0.5f);
+            mTrackOn = p.accent;
+            mTrackOff = p.trackOff;
+            mThumbOff = p.thumbOff;
+            mThumbOn = p.thumbOn;
+            setClickable(true);
+            setOnClickListener(v -> toggle());
+        }
+
+        void setOnCheckedChangeListener(OnCheckedChangeListener l) {
+            mListener = l;
+        }
+
+        boolean isChecked() {
+            return mChecked;
+        }
+
+        void toggle() {
+            if (isEnabled()) {
+                setChecked(!mChecked, true);
+            }
+        }
+
+        void setChecked(boolean checked, boolean animate) {
+            if (mChecked == checked) {
+                if (!animate) {
+                    mProgress = checked ? 1f : 0f;
+                    invalidate();
+                }
+                return;
+            }
+            mChecked = checked;
+            if (mAnim != null) {
+                mAnim.cancel();
+            }
+            float target = checked ? 1f : 0f;
+            if (animate) {
+                mAnim = ValueAnimator.ofFloat(mProgress, target);
+                mAnim.setDuration(180L);
+                mAnim.setInterpolator(new DecelerateInterpolator());
+                mAnim.addUpdateListener(a -> {
+                    mProgress = (Float) a.getAnimatedValue();
+                    invalidate();
+                });
+                mAnim.start();
+            } else {
+                mProgress = target;
+                invalidate();
+            }
+            if (mListener != null) {
+                mListener.onCheckedChanged(this, checked);
+            }
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            if (mAnim != null) {
+                mAnim.cancel();
+            }
+            super.onDetachedFromWindow();
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            setMeasuredDimension(mWidthPx, mHeightPx);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            float r = h * 0.5f;
+
+            mTrackRect.set(0f, 0f, w, h);
+            mPaint.setColor(blendColor(mTrackOff, mTrackOn, mProgress));
+            canvas.drawRoundRect(mTrackRect, r, r, mPaint);
+
+            float inset = h * 0.13f;
+            float thumbR = r - inset;
+            float cx = r + (w - h) * mProgress;
+            mPaint.setColor(blendColor(mThumbOff, mThumbOn, mProgress));
+            canvas.drawCircle(cx, r, thumbR, mPaint);
+        }
+
+        private static int blendColor(int from, int to, float ratio) {
+            float inv = 1f - ratio;
+            int a = (int) (Color.alpha(from) * inv + Color.alpha(to) * ratio + 0.5f);
+            int r = (int) (Color.red(from) * inv + Color.red(to) * ratio + 0.5f);
+            int g = (int) (Color.green(from) * inv + Color.green(to) * ratio + 0.5f);
+            int b = (int) (Color.blue(from) * inv + Color.blue(to) * ratio + 0.5f);
+            return Color.argb(a, r, g, b);
+        }
     }
 }
