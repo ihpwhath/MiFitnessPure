@@ -6,7 +6,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <application
         android:name=".MiFitnessApp"
-        android:label="MiFitnessAdAway"
+        android:label="米健无尘"
         android:allowBackup="false"
         android:theme="@android:style/Theme.DeviceDefault">
 
@@ -35,7 +35,7 @@
             android:name=".LauncherAlias"
             android:exported="true"
             android:targetActivity=".SettingsActivity"
-            android:label="MiFitnessAdAway">
+            android:label="米健无尘">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

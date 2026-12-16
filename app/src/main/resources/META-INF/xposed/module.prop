@@ -1,3 +1,5 @@
+name=米健无尘 (MiFitnessPure)
+description=移除小米运动健康广告与运营弹窗，支持实时开关与表盘导出
 minApiVersion=102
 targetApiVersion=102
 staticScope=true

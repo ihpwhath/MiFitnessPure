@@ -111,6 +111,8 @@ public class AdAwayModule extends XposedModule {
 
     /** 两阶段安装控制 */
     private final AtomicBoolean mPhase2Installed = new AtomicBoolean(false);
+    private final AtomicBoolean mPhase2PostScheduled = new AtomicBoolean(false);
+    private volatile boolean mRnBannerHookInstalled;
     private volatile ClassLoader mTargetClassLoader;
     private Map<String, Class<?>> mInstallClassCache;
 
@@ -189,7 +191,8 @@ public class AdAwayModule extends XposedModule {
         try {
             mInstallClassCache = new HashMap<>(48);
             installPhase1Hooks(cl, mInstallClassCache);
-            schedulePhase2IdleInstall();
+            // 非 MainActivity 启动场景（如深链/Splash）下的最终保底
+            MAIN_HANDLER.postDelayed(() -> installPhase2HooksOnce("boot-fallback"), 1500L);
             if (debugLog()) {
                 long elapsedUs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1000L;
                 log(Log.INFO, TAG, "phase1 hooks installed in " + elapsedUs + "us");
@@ -598,7 +601,11 @@ public class AdAwayModule extends XposedModule {
         hookMainActivityOnCreate(cl, cache);
     }
 
-    private void schedulePhase2IdleInstall() {
+    /** 首帧渲染后再异步安装 Phase 2，避免占满冷启动 TTID 关键路径（600ms 保底防主线程持续繁忙） */
+    private void schedulePhase2PostFirstFrame() {
+        if (mPhase2Installed.get() || !mPhase2PostScheduled.compareAndSet(false, true)) {
+            return;
+        }
         MAIN_HANDLER.post(() -> {
             if (mPhase2Installed.get()) {
                 return;
@@ -608,6 +615,7 @@ public class AdAwayModule extends XposedModule {
                 return false;
             });
         });
+        MAIN_HANDLER.postDelayed(() -> installPhase2HooksOnce("delay"), 600L);
     }
 
     private void installPhase2HooksOnce(String trigger) {
@@ -687,7 +695,6 @@ public class AdAwayModule extends XposedModule {
                 }
                 reloadFlags();
                 Object result = chain.proceed();
-                schedulePhase2IdleInstall();
                 if (dndSync()) {
                     logDndPermission();
                     Class<?> zenUtils = mZenUtilsClass;
@@ -702,14 +709,15 @@ public class AdAwayModule extends XposedModule {
     }
 
     private void hookMainActivityOnCreate(ClassLoader cl, Map<String, Class<?>> cache) {
-        tryHook("MainActivity.onCreate (phase2 fallback)", () -> {
+        tryHook("MainActivity.onCreate (phase2 post-frame)", () -> {
             Class<?> act = loadClass(cl, cache, "com.xiaomi.fitness.main.MainActivity");
             Method onCreate = act.getDeclaredMethod("onCreate", Bundle.class);
             onCreate.setAccessible(true);
             hook(onCreate).intercept(chain -> {
                 reloadFlags();
-                installPhase2HooksOnce("MainActivity");
-                return chain.proceed();
+                Object result = chain.proceed();
+                schedulePhase2PostFirstFrame();
+                return result;
             });
         });
     }
@@ -778,6 +786,7 @@ public class AdAwayModule extends XposedModule {
                 }
                 return chain.proceed();
             });
+            mRnBannerHookInstalled = true;
         });
     }
 
@@ -1737,7 +1746,7 @@ public class AdAwayModule extends XposedModule {
                     }
                     switch (route) {
                         case YRN_ROUTE_HEALTH_TAB:
-                            if (isEnabled(FLAG_HEALTH_BANNER)) {
+                            if (isEnabled(FLAG_HEALTH_BANNER) && !mRnBannerHookInstalled) {
                                 final int[] anchorMisses = new int[1];
                                 watchView(root, "health banner fallback error",
                                         RN_WATCH_TIMEOUT_MS,

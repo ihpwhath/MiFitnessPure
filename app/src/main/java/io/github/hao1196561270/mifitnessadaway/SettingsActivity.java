@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -18,6 +19,7 @@ import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -55,6 +57,7 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
 
     private static final String UI_PREFS = "adaway_ui";
     private static final String DEFAULT_EXPORT_PATH = "Download";
+    private static final String GITHUB_URL = "https://github.com/ihpwhath/MiFitnessPure";
     private static final long BIND_TIMEOUT_MS = 1200L;
 
     private static final int BIND_CONNECTING = 0;
@@ -168,6 +171,8 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
                 {"调试日志", Prefs.KEY_DEBUG_LOG},
                 {"隐藏桌面图标", Prefs.KEY_HIDE_ICON},
         }, null);
+
+        root.addView(buildFooterLink());
 
         setContentView(scroll);
         setupEdgeToEdge(root);
@@ -292,7 +297,7 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
         box.setPadding(dp(2), 0, dp(2), dp(16));
 
         TextView title = new TextView(this);
-        title.setText("MiFitnessAdAway");
+        title.setText("米健无尘");
         title.setTextSize(26);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setLetterSpacing(-0.02f);
@@ -590,6 +595,31 @@ public class SettingsActivity extends Activity implements XposedServiceHelper.On
         row.setClickable(true);
         row.setOnClickListener(v -> showExportPathDialog());
         container.addView(row);
+    }
+
+    private View buildFooterLink() {
+        TextView link = new TextView(this);
+        link.setText("GitHub · ihpwhath/MiFitnessPure  ↗");
+        link.setTextSize(13);
+        link.setTextColor(mPalette.textSecondary);
+        link.setGravity(Gravity.CENTER);
+        link.setMinimumHeight(dp(44));
+        link.setPadding(dp(16), dp(10), dp(16), dp(10));
+        link.setBackground(rippleCard(mPalette.pillBg, dp(999)));
+        link.setClickable(true);
+        link.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(GITHUB_URL)));
+            } catch (Throwable t) {
+                Toast.makeText(this, "无法打开浏览器", Toast.LENGTH_SHORT).show();
+            }
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.CENTER_HORIZONTAL;
+        lp.topMargin = dp(4);
+        link.setLayoutParams(lp);
+        return link;
     }
 
     // ===================== 状态同步与摘要刷新 =====================
